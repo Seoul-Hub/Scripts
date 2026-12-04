@@ -885,7 +885,7 @@ end)
 ----------------------------------------------------------------
 -- Auto Boss: logic
 ----------------------------------------------------------------
-local GATE_COOLDOWN = 12      -- seconds between ChallengeBoss calls (teleport takes a moment)
+local GATE_COOLDOWN = 30      -- seconds between ChallengeBoss calls (teleport takes a moment)
 local IDLE_REENTER = 25       -- boss place, no boss found for this long -> back to the overworld
 local BOSS_TIMEOUT = 300      -- give up on a boss fight after this many seconds
 local BOSS_REENGAGE = 30      -- re-send the attack order every N seconds while the boss is alive
