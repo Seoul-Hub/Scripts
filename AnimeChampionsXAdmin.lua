@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.6",
+    Title = "v2.7",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -420,7 +420,20 @@ local MapEnemies = {
         { "Marine Cannoneer",  "marine_cannoneer" },
         { "Marine Officer",    "marine_officer" },
     },
-    ninja  = {},
+    ninja  = {
+        { "Fire Kunoichi",      "fire_kunoichi" },
+        { "Fire Shinobi",       "fire_shinobi" },
+        { "Fire Jonin",         "fire_jonin" },
+        { "Lightning Kunoichi", "lightning_kunoichi" },
+        { "Lightning Shinobi",  "lightning_shinob" },
+        { "Lightning Jonin",    "lightning_jonin" },
+        { "Sand Kunoichi",      "nature_kunoichi" },
+        { "Sand Shinobi",       "nature_shinobi" },
+        { "Sand Jonin",         "nature_jonin" },
+        { "Water Kunoichi",     "water_kunoichi" },
+        { "Water Shinobi",      "water_shinobi" },
+        { "Water Jonin",        "water_jonin" },
+    },
     city   = {},
 }
 
@@ -485,9 +498,13 @@ local NEAR_RADIUS = 5         -- studs: an unselected enemy this close to the ta
 local ENGAGE_SLEEP = 0.8      -- sleep after teleporting, before looking for the remote and engaging
 
 -- Targets that are attacked even when an unselected enemy stands within NEAR_RADIUS studs
--- (Alien Brute = alien3). Every other selected enemy is skipped in that case.
+-- (Alien Brute, Jonin). Every other selected enemy is skipped in that case.
 local IGNORE_NEARBY = {
-    alien3 = true,
+    alien3 = true,           -- Alien Brute
+    fire_jonin = true,       -- Jonin (all four)
+    lightning_jonin = true,
+    nature_jonin = true,
+    water_jonin = true,
 }
 
 -- Where the enemies live: "Enemies" folder -> workspace:GetChildren()[70] (if it is a Folder) -> workspace itself
