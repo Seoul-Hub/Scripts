@@ -434,7 +434,18 @@ local MapEnemies = {
         { "Water Shinobi",      "water_shinobi" },
         { "Water Jonin",        "water_jonin" },
     },
-    city   = {},
+    city   = {
+        { "Bound Spirit",    "bound_spirit" },
+        { "Cursed Spirit",   "cursed_spirit" },
+        { "Vessel",          "vessel" },
+        { "Weeping Bud",     "weeping_bud" },
+        { "Malformed Curse", "malformed_curse" },
+        { "Spirit User",     "spirit_user" },
+        -- workspace.Maps.city.Enemies.VeilVessels.veil_vessel_1 / 2 / 3
+        { "Veil Vessel 1",   "veil_vessel_1" },
+        { "Veil Vessel 2",   "veil_vessel_2" },
+        { "Veil Vessel 3",   "veil_vessel_3" },
+    },
 }
 
 -- Boss map dropdown: display name <-> internal id
@@ -543,6 +554,18 @@ local function getEnemiesRoot()
     return workspace
 end
 
+-- Extra places where enemies live (outside the normal enemies root):
+-- workspace.Maps.city.Enemies.VeilVessels (veil_vessel_1 / 2 / 3)
+local function getExtraEnemyRoots()
+    local roots = {}
+    local maps = workspace:FindFirstChild("Maps")
+    local city = maps and maps:FindFirstChild("city")
+    local cityEnemies = city and city:FindFirstChild("Enemies")
+    local veil = cityEnemies and cityEnemies:FindFirstChild("VeilVessels")
+    if veil then table.insert(roots, veil) end
+    return roots
+end
+
 local function isAlive(model)
     if not model or not model.Parent then return false end
     local hum = model:FindFirstChildOfClass("Humanoid")
@@ -562,7 +585,6 @@ end
 
 -- Collect selected enemies (checks the root and one level of sub folders), sorted by distance
 local function collectEnemies(fromPos)
-    local root = getEnemiesRoot()
     local found = {}
 
     local function consider(inst)
@@ -579,13 +601,20 @@ local function collectEnemies(fromPos)
         end
     end
 
-    for _, child in ipairs(root:GetChildren()) do
-        consider(child)
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do
-                consider(sub)
+    local function scan(root)
+        for _, child in ipairs(root:GetChildren()) do
+            consider(child)
+            if child:IsA("Folder") then
+                for _, sub in ipairs(child:GetChildren()) do
+                    consider(sub)
+                end
             end
         end
+    end
+
+    scan(getEnemiesRoot())
+    for _, extra in ipairs(getExtraEnemyRoots()) do
+        scan(extra)
     end
 
     table.sort(found, function(a, b) return a.dist < b.dist end)
@@ -600,11 +629,11 @@ local function collectForeign()
     local strict = (root == workspace)
     local found = {}
 
-    local function consider(inst)
+    local function consider(inst, isStrict)
         if not inst:IsA("Model") then return end
         if State.TargetNames[inst.Name] then return end
         if Players:GetPlayerFromCharacter(inst) then return end
-        if strict and not KnownEnemyNames[inst.Name] then return end
+        if isStrict and not KnownEnemyNames[inst.Name] then return end
         if not isAlive(inst) then return end
 
         local ok, pivot = pcall(function() return inst:GetPivot() end)
@@ -613,13 +642,20 @@ local function collectForeign()
         end
     end
 
-    for _, child in ipairs(root:GetChildren()) do
-        consider(child)
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do
-                consider(sub)
+    local function scan(scanRoot, isStrict)
+        for _, child in ipairs(scanRoot:GetChildren()) do
+            consider(child, isStrict)
+            if child:IsA("Folder") then
+                for _, sub in ipairs(child:GetChildren()) do
+                    consider(sub, isStrict)
+                end
             end
         end
+    end
+
+    scan(root, strict)
+    for _, extra in ipairs(getExtraEnemyRoots()) do
+        scan(extra, false)
     end
     return found
 end
