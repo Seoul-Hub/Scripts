@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.1",
+    Title = "v2.2",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -473,6 +473,13 @@ local KILL_GRACE = 8          -- after a kill, don't wait longer than this for t
 local SKIP_TIME = 10          -- seconds to ignore an enemy that could not be attacked
 local TELEPORT_SLEEP = 0.5    -- sleep after teleporting, before the attack order
 local NEAR_RADIUS = 5         -- studs: an unselected enemy this close to the target makes us skip it
+local ENGAGE_SLEEP = 0.8      -- sleep after teleporting, before looking for the remote and engaging
+
+-- Targets that are attacked even when an unselected enemy stands within NEAR_RADIUS studs
+-- (Alien Brute = alien3). Every other selected enemy is skipped in that case.
+local IGNORE_NEARBY = {
+    alien3 = true,
+}
 
 -- Where the enemies live: "Enemies" folder -> workspace:GetChildren()[70] (if it is a Folder) -> workspace itself
 local function getEnemiesRoot()
@@ -588,7 +595,7 @@ local function pickTarget(enemies, foreign)
         local idx = ((State.TypeCursor - 1 + i) % count) + 1
         local name = order[idx]
         for _, e in ipairs(enemies) do -- already sorted by distance
-            if e.name == name and not hasForeignNearby(e.pos, foreign) then
+            if e.name == name and (IGNORE_NEARBY[e.name] or not hasForeignNearby(e.pos, foreign)) then
                 State.LastTypeIdx = idx
                 return e
             end
@@ -860,14 +867,16 @@ local function farmStep()
     if not target then return end
 
     -- teleport to the target, then sleep before attacking
+    local teleported = false
     if target.dist > TELEPORT_MIN_DIST then
+        teleported = true
         root.CFrame = target.model:GetPivot() + Vector3.new(0, 3, 0)
         task.wait(TELEPORT_SLEEP)
 
         -- things move while we sleep: re-check the target and its surroundings
         if not isAlive(target.model) then return end
         local okP, pivot = pcall(function() return target.model:GetPivot() end)
-        if okP and hasForeignNearby(pivot.Position, collectForeign()) then
+        if okP and not IGNORE_NEARBY[target.name] and hasForeignNearby(pivot.Position, collectForeign()) then
             State.Skipped[target.model] = tick()
             return
         end
@@ -884,6 +893,9 @@ local function farmStep()
         dropsSinceKill = false,
         pending = nil,
     }
+
+    -- sleep after the teleport, then look for the remote and engage
+    if teleported then task.wait(ENGAGE_SLEEP) end
 
     -- attack: retry until the remote is found and the order is sent
     if engageWithRetry(target.model, ENGAGE_RETRY_TIME) then
