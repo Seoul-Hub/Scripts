@@ -2081,15 +2081,15 @@ do
     local CARD_KEY = {}
     for _, id in ipairs(CARDS) do CARD_KEY[id:gsub("_", "")] = id end
 
-    local RAID_ORDER = { "marines", "cursed_city" }
-    local RAID_DISPLAY = { marines = "Marines", cursed_city = "Cursed City" }
+    local RAID_ORDER = { "marines", "curse_city" }
+    local RAID_DISPLAY = { marines = "Marines", curse_city = "Curse City" }
     local RAID_OPTIONS, RAID_ID_BY_DISPLAY = {}, {}
     for _, id in ipairs(RAID_ORDER) do
         table.insert(RAID_OPTIONS, RAID_DISPLAY[id])
         RAID_ID_BY_DISPLAY[RAID_DISPLAY[id]] = id
     end
 
-    State.RaidChoice = ""   -- marines / cursed_city
+    State.RaidChoice = ""   -- marines / curse_city
     State.RaidTier = 1      -- 1 - 3
     State.AutoSolo = false
     State.AutoRepeat = false
