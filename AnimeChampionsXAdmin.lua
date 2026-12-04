@@ -2531,7 +2531,7 @@ do
     end)
 
     ------------------------------------------------ UI
-    local RaidTab = Window:Tab({ Title = "Raid", Icon = "sword", Locked = false })
+    local RaidTab = MainSection:Tab({ Title = "Raid", Icon = "sword", Locked = false })
 
     RaidTab:Section({ Title = "Lobby", Box = false, Opened = true })
 
@@ -2630,6 +2630,116 @@ do
         end
     end)
 end
+
+----------------------------------------------------------------
+-- Summon tab
+----------------------------------------------------------------
+local SUMMON_DELAY = 1.5 -- seconds between two pulls (raise it if the server rejects fast pulls)
+
+-- banner id (sent to PullFromBanner) <-> dropdown display name
+local BannerOrder = { "alien", "pirate", "ninja", "city" }
+local BannerDisplay = {
+    alien  = "Blue Planet",
+    pirate = "Pirate Town",
+    ninja  = "Land of Ninjas",
+    city   = "Cursed City",
+}
+local BannerOptions = {}
+local BannerIdByDisplay = {}
+for _, id in ipairs(BannerOrder) do
+    table.insert(BannerOptions, BannerDisplay[id])
+    BannerIdByDisplay[BannerDisplay[id]] = id
+end
+
+State.SummonBanner = ""   -- selected banner id (alien / pirate / ninja / city)
+State.SummonAmount = 10   -- Custom How Many (1 - 10)
+State.AutoSummon = false
+
+local Summon = MainSection:Tab({ Title = "Summon", Icon = "star", Locked = false })
+
+Summon:Section({ Title = "Banner", Box = false, Opened = true })
+
+local BannerDropdown
+BannerDropdown = Summon:Dropdown({
+    Title = "Select Banner",
+    Flag = "SummonBannerDropdown",
+    Desc = "Selected: None",
+    Values = BannerOptions,
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        local display = normalizeList(option)[1]
+        State.SummonBanner = display and BannerIdByDisplay[display] or ""
+        pcall(function()
+            if BannerDropdown and BannerDropdown.SetDesc then
+                BannerDropdown:SetDesc("Selected: " .. (display or "None"))
+            end
+        end)
+    end
+})
+
+Summon:Slider({
+    Title = "Custom How Many",
+    Flag = "SummonAmountSlider",
+    Desc = "How many summons per pull.",
+    Step = 1,
+    Value = { Min = 1, Max = 10, Default = 10 },
+    Callback = function(value)
+        local n = tonumber(value)
+        if n then
+            State.SummonAmount = math.clamp(math.floor(n), 1, 10)
+        end
+    end
+})
+
+Summon:Section({ Title = "Auto Summon", Box = false, Opened = true })
+
+Summon:Toggle({
+    Title = "Auto Summon",
+    Flag = "AutoSummonToggle",
+    Desc = "Keeps pulling from the selected banner.",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.AutoSummon = state
+        if state and State.SummonBanner == "" then
+            WindUI:Notify({
+                Title = "Auto Summon",
+                Content = "Select a banner first.",
+                Duration = 3,
+                Icon = "ban",
+            })
+        end
+    end
+})
+
+-- ReplicatedStorage.Network.PullFromBanner:InvokeServer(bannerId, amount, nil)
+task.spawn(function()
+    while State.Running do
+        task.wait(0.25)
+
+        if State.AutoSummon and State.SummonBanner ~= "" then
+            local remote = waitNetworkRemote("PullFromBanner", 5) -- retries until the remote exists
+            if remote then
+                local banner, amount = State.SummonBanner, State.SummonAmount
+                local ok, err
+                if remote:IsA("RemoteFunction") then
+                    ok, err = pcall(function() return remote:InvokeServer(banner, amount, nil) end)
+                else
+                    ok, err = pcall(function() remote:FireServer(banner, amount, nil) end)
+                end
+
+                if ok then
+                    task.wait(SUMMON_DELAY)
+                else
+                    warn("[Seoul Hub] PullFromBanner failed: " .. tostring(err))
+                    task.wait(3)
+                end
+            end
+        end
+    end
+end)
 
 ----------------------------------------------------------------
 -- Player tab
