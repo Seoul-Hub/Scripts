@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.5",
+    Title = "v2.6",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -419,7 +419,6 @@ local MapEnemies = {
         { "Marine Rifleman",   "marine_rifleman" },
         { "Marine Cannoneer",  "marine_cannoneer" },
         { "Marine Officer",    "marine_officer" },
-        { "Marine Lieutenant", "marine_lieutenant" },
     },
     ninja  = {},
     city   = {},
@@ -442,6 +441,9 @@ for _, mapId in ipairs(MapOrder) do
         KnownEnemyNames[e[2]] = true
     end
 end
+
+-- Not in the Select Enemies list, but still a known mob (counts as an unselected enemy nearby)
+KnownEnemyNames["marine_lieutenant"] = true
 
 -- Which map is the player standing in? = the map whose Waypoints.spawn is closest
 local function detectMap()
