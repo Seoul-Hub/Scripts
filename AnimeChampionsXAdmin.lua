@@ -328,7 +328,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v1.8",
+    Title = "v2.0",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -633,32 +633,74 @@ local function pickTarget(enemies, foreign)
 end
 
 -- Game modules: the game's own click = EngagePack:FireServer(serverEntityOfPack)
-local Mods = {}
-do
-    local ok = pcall(function()
-        Mods.World      = require(ReplicatedStorage.Shared.ecs.world)
-        Mods.Components = require(ReplicatedStorage.Shared.Components)
-        Mods.Packs      = require(ReplicatedStorage.Shared.combat.Packs)
-        Mods.Replicator = require(ReplicatedStorage.Client.replicator)
-        local C = Mods.Components
-        Mods.Query = Mods.World:query(C.CharacterModel):with(C.Targetable, C.Team):without(C.Sealed):cached()
+-- Loaded with WaitForChild + retries: right after a teleport (boss place) the modules are not
+-- replicated yet, and a single failed require used to leave Auto Boss / Auto Farm unable to attack.
+local Mods = { Ready = false }
+
+local function loadMods(timeout)
+    if Mods.Ready then return true end
+    timeout = timeout or 3
+    local ok, err = pcall(function()
+        local shared = ReplicatedStorage:WaitForChild("Shared", timeout)
+        local client = ReplicatedStorage:WaitForChild("Client", timeout)
+        assert(shared and client, "Shared / Client not found")
+
+        local world = shared:WaitForChild("ecs", timeout):WaitForChild("world", timeout)
+        local comps = shared:WaitForChild("Components", timeout)
+        local packs = shared:WaitForChild("combat", timeout):WaitForChild("Packs", timeout)
+        local repl  = client:WaitForChild("replicator", timeout)
+
+        local World      = require(world)
+        local Components = require(comps)
+        local Packs      = require(packs)
+        local Replicator = require(repl)
+
+        local C = Components
+        local query = World:query(C.CharacterModel):with(C.Targetable, C.Team):without(C.Sealed):cached()
+        assert(query ~= nil, "query is nil")
+
+        Mods.World, Mods.Components, Mods.Packs, Mods.Replicator, Mods.Query = World, Components, Packs, Replicator, query
     end)
     Mods.Ready = ok and Mods.Query ~= nil
-    if not Mods.Ready then
-        warn("[Seoul Hub] Could not load game modules, Auto Farm cannot attack")
-    end
+    if not Mods.Ready then dbg("loadMods failed: " .. tostring(err)) end
+    return Mods.Ready
+end
+
+loadMods(3)
+if not Mods.Ready then
+    warn("[Seoul Hub] Game modules not ready yet, retrying in the background...")
+    task.spawn(function()
+        while State.Running and not Mods.Ready do
+            loadMods(5)
+            if not Mods.Ready then task.wait(2) end
+        end
+        if Mods.Ready then dbg("game modules loaded") end
+    end)
+end
+
+-- workspace model -> ECS entity (also matches when the entity's model is a child / parent of the model)
+local function entityOfModel(model)
+    if not (Mods.Ready or loadMods(1)) then return nil end
+    local ok, result = pcall(function()
+        for entity, m in Mods.Query do
+            if m == model then
+                return entity
+            end
+        end
+        for entity, m in Mods.Query do
+            if typeof(m) == "Instance" and (m:IsDescendantOf(model) or model:IsDescendantOf(m)) then
+                return entity
+            end
+        end
+    end)
+    return ok and result or nil
 end
 
 -- workspace model -> pack (the game's own grouping of mobs standing together)
 local function packOfModel(model)
-    if not Mods.Ready then return nil end
-    local ok, result = pcall(function()
-        for entity, m in Mods.Query do
-            if m == model then
-                return Mods.Packs.packOf(entity)
-            end
-        end
-    end)
+    local entity = entityOfModel(model)
+    if not entity then return nil end
+    local ok, result = pcall(function() return Mods.Packs.packOf(entity) end)
     return ok and result or nil
 end
 
@@ -704,11 +746,21 @@ local function firePrompts(model)
     return fired
 end
 
--- Attack once: EngagePack on the enemy's pack, prompts only if that is impossible
+-- Attack once: EngagePack on the enemy's pack, then on the entity itself (bosses are often
+-- not part of a pack), prompts only if both are impossible
 local function attackEnemy(model)
-    local pack = packOfModel(model)
-    if pack and engagePack(pack) then
-        return true
+    local entity = entityOfModel(model)
+    if not entity then
+        dbg("attackEnemy: no ECS entity for", model.Name, "(modules ready: " .. tostring(Mods.Ready) .. ")")
+    else
+        local okPack, pack = pcall(function() return Mods.Packs.packOf(entity) end)
+        if okPack and pack and engagePack(pack) then
+            return true
+        end
+        dbg("attackEnemy: no pack for", model.Name, "-> engaging the entity itself")
+        if engagePack(entity) then
+            return true
+        end
     end
     return firePrompts(model)
 end
@@ -895,6 +947,10 @@ local OPEN_RETRY = 3          -- seconds between OpenChest attempts
 local OPEN_MAX_TRIES = 4      -- OpenChest attempts before giving up
 local CLICK_INTERVAL = 0.4    -- seconds between clicks on the reward popup
 local CLICK_MAX = 10          -- clicks before giving up on MatchResults_Open
+local INTRO_FALLBACK = 12     -- boss place: wait this long for EnemySpawnIntroAnimation, then go to the boss anyway
+local ADD_REENGAGE = 4        -- seconds between attack orders on a mob that spawned during the boss fight
+local ADD_TIMEOUT = 40        -- give up on one spawned mob after this many seconds
+local ADD_SEEN_GRACE = 3      -- a new model needs an ECS entity within this many seconds to count as an enemy
 
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 
@@ -902,19 +958,67 @@ local function isUuid(s)
     return type(s) == "string" and s:match(UUID_PATTERN) ~= nil
 end
 
--- Clicks the middle of the screen (also dismisses the reward popup)
+-- Where to click when no "tap / click / continue" element is found (fraction of the screen).
+-- Bottom-center, away from the middle of the screen. Change it if you want another spot.
+local CLICK_FALLBACK = Vector2.new(0.5, 0.92)
+
+-- Looks for a visible "Tap anywhere / Click to continue" style label (or a button) and returns it
+local function findTapElement()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.AbsoluteSize.X > 0 then
+            local t = tostring(d.Text):lower()
+            if t:find("tap") or t:find("click") or t:find("continue") then
+                -- every parent must be visible / enabled too
+                local shown, p = true, d.Parent
+                while p and p ~= pg do
+                    if (p:IsA("GuiObject") and not p.Visible) or (p:IsA("LayerCollector") and not p.Enabled) then
+                        shown = false
+                        break
+                    end
+                    p = p.Parent
+                end
+                if shown then return d end
+            end
+        end
+    end
+    return nil
+end
+
+-- Clicks the "tap anywhere" element if there is one, otherwise a spot near the bottom of the screen
+-- (never the middle of the screen)
 local function clickAnywhere()
-    pcall(function()
+    local x, y
+    local el = findTapElement()
+
+    if el then
+        local inset = GuiService:GetGuiInset()
+        x = el.AbsolutePosition.X + el.AbsoluteSize.X / 2
+        y = el.AbsolutePosition.Y + el.AbsoluteSize.Y / 2 + inset.Y
+        dbg("click target: \"" .. tostring(el.Text) .. "\" (" .. el:GetFullName() .. ")")
+
+        if el:IsA("TextButton") and firesignal then
+            pcall(function() firesignal(el.MouseButton1Click) end)
+            pcall(function() firesignal(el.Activated) end)
+        end
+    else
         local cam = workspace.CurrentCamera
         local size = cam and cam.ViewportSize or Vector2.new(800, 600)
-        local x, y = size.X / 2, size.Y / 2
+        x, y = size.X * CLICK_FALLBACK.X, size.Y * CLICK_FALLBACK.Y
+        dbg(string.format("click target: fallback (%.0f, %.0f)", x, y))
+    end
+
+    pcall(function()
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
         task.wait(0.05)
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
     end)
     pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton1(Vector2.new(0, 0))
+        VirtualInputManager:SendTouchEvent(1, 0, x, y)
+        task.wait(0.05)
+        VirtualInputManager:SendTouchEvent(1, 2, x, y)
     end)
 end
 
@@ -1100,6 +1204,14 @@ end
 local function findBoss()
     local B = State.Boss
 
+    local introName = State.Intro and State.Intro.boss
+    if introName then
+        local fromIntro = workspace:FindFirstChild(introName)
+        if fromIntro and fromIntro:IsA("Model") and fromIntro ~= B.lastModel and isAlive(fromIntro) then
+            return fromIntro
+        end
+    end
+
     if State.BossMap ~= "" then
         local preferred = workspace:FindFirstChild(State.BossMap .. "_boss")
         if preferred and preferred:IsA("Model") and preferred ~= B.lastModel and isAlive(preferred) then
@@ -1154,9 +1266,51 @@ local function returnToOverworld()
     end
 end
 
+-- PlayEffect(9, "EnemySpawnIntroAnimation", nil, {id=..., __entityModel=true}, Animations.movement.alien_boss.spawnIn)
+-- The boss spawn intro: Auto Boss waits for it before teleporting to the boss.
+State.Intro = { at = 0, boss = nil, id = nil }
+
+connectNetworkEvent("PlayEffect", function(arg1, effectName, arg3, info, anim)
+    if effectName ~= "EnemySpawnIntroAnimation" then return end
+
+    -- the animation sits in Animations.movement.<boss id>_boss, regular mobs use another folder
+    local parentName
+    if typeof(anim) == "Instance" and anim.Parent then parentName = anim.Parent.Name end
+    dbg("PlayEffect EnemySpawnIntroAnimation | anim parent=" .. tostring(parentName) .. " | id=" .. tostring(type(info) == "table" and info.id or nil))
+
+    if parentName and not parentName:lower():find("boss") then return end -- normal mob spawn
+
+    State.Intro.at = tick()
+    State.Intro.boss = parentName
+    State.Intro.id = type(info) == "table" and info.id or nil
+end)
+
+-- Mobs that spawn while the boss is being fought: models that were not there when the fight started.
+local function newWeakSet() return setmetatable({}, { __mode = "k" }) end
+
+local function snapshotEnemies()
+    local set = newWeakSet()
+    local root = getEnemiesRoot()
+    for _, child in ipairs(root:GetChildren()) do
+        if child:IsA("Model") then set[child] = true end
+        if child:IsA("Folder") then
+            for _, sub in ipairs(child:GetChildren()) do
+                if sub:IsA("Model") then set[sub] = true end
+            end
+        end
+    end
+    return set
+end
+
 local function resetBossStage()
     local B = State.Boss
+    B.baseline = newWeakSet()
+    B.addSeen = newWeakSet()
+    B.addDropped = newWeakSet()
+    B.addState = newWeakSet()
+    B.fightingAdds = false
     B.stage = "idle"
+    B.bossSeenAt = nil
     B.model = nil
     B.chest = nil
     B.victory = false
@@ -1221,6 +1375,82 @@ connectNetworkEvent("MatchResults_Open", function()
     end
 end)
 
+-- Nearest living mob that spawned during the boss fight (nil when there is none)
+local function nextAdd(fromPos, now)
+    local B = State.Boss
+    local rootInst = getEnemiesRoot()
+    local best, bestDist
+
+    local function consider(inst)
+        if not inst:IsA("Model") then return end
+        if inst == B.model or B.baseline[inst] or B.addDropped[inst] then return end
+        if inst.Name:match("_boss$") then return end
+        if Players:GetPlayerFromCharacter(inst) then return end
+        if not isAlive(inst) then return end
+
+        -- a real enemy has an ECS entity (without the game modules: a Humanoid)
+        local isEnemy = entityOfModel(inst) ~= nil
+        if not isEnemy and not Mods.Ready and inst:FindFirstChildOfClass("Humanoid") then isEnemy = true end
+        if not isEnemy then
+            local first = B.addSeen[inst]
+            if not first then
+                B.addSeen[inst] = now
+            elseif now - first > ADD_SEEN_GRACE then
+                B.addDropped[inst] = true -- effect / prop model, not an enemy
+            end
+            return
+        end
+
+        local state = B.addState[inst]
+        if state and now - state.start > ADD_TIMEOUT then
+            dbg("mob", inst.Name, "timed out, back to the boss")
+            B.addDropped[inst] = true
+            return
+        end
+
+        local ok, pivot = pcall(function() return inst:GetPivot() end)
+        if not ok then return end
+        local dist = (pivot.Position - fromPos).Magnitude
+        if not bestDist or dist < bestDist then
+            best, bestDist = inst, dist
+        end
+    end
+
+    for _, child in ipairs(rootInst:GetChildren()) do
+        consider(child)
+        if child:IsA("Folder") then
+            for _, sub in ipairs(child:GetChildren()) do consider(sub) end
+        end
+    end
+    return best, bestDist
+end
+
+-- Go to a spawned mob and send the attack order (re-sent every ADD_REENGAGE seconds)
+local function attackAdd(add, root, dist, now)
+    local B = State.Boss
+    local state = B.addState[add]
+    if not state then
+        state = { start = now, lastAttack = 0, tries = 0 }
+        B.addState[add] = state
+        dbg("mob spawned during the boss fight:", add.Name, "-> attacking it first")
+    end
+
+    if dist and dist > TELEPORT_MIN_DIST then
+        pcall(function() root.CFrame = add:GetPivot() + Vector3.new(0, 3, 0) end)
+        task.wait(TELEPORT_SLEEP)
+        if not isAlive(add) then return end
+    end
+
+    if now - state.lastAttack >= ADD_REENGAGE then
+        state.lastAttack = now
+        state.tries += 1
+        if not attackEnemy(add) and state.tries >= 4 then
+            warn("[Seoul Hub] Could not attack " .. add.Name .. ", ignoring it")
+            B.addDropped[add] = true
+        end
+    end
+end
+
 local function bossStep()
     local B = State.Boss
     local char = LocalPlayer.Character
@@ -1240,6 +1470,24 @@ local function bossStep()
                 return
             end
             if not root then return end
+
+            -- wait for the PlayEffect "EnemySpawnIntroAnimation" before teleporting to the boss
+            -- (falls back after INTRO_FALLBACK seconds, e.g. when the event fired before the script loaded)
+            local intro = State.Intro
+            B.bossSeenAt = B.bossSeenAt or now
+            if not (intro.at > 0 and intro.at >= B.idleSince - 10) then
+                if now - B.bossSeenAt < INTRO_FALLBACK then
+                    if now - (B.introLog or 0) >= 5 then
+                        B.introLog = now
+                        dbg("boss found, waiting for EnemySpawnIntroAnimation...")
+                    end
+                    return
+                end
+                dbg("no EnemySpawnIntroAnimation seen after " .. INTRO_FALLBACK .. "s, going to the boss anyway")
+            else
+                dbg("EnemySpawnIntroAnimation seen -> teleporting to the boss")
+            end
+            intro.at = 0
 
             B.model = boss
             B.lastId = bossIdOf(boss) or B.lastId
@@ -1261,6 +1509,11 @@ local function bossStep()
                 pending = nil,
                 isBoss = true,
             }
+            B.baseline = snapshotEnemies()
+            B.addSeen = newWeakSet()
+            B.addDropped = newWeakSet()
+            B.addState = newWeakSet()
+            B.fightingAdds = false
             B.stage = "fighting"
             B.start = tick()
             B.engaged = false
@@ -1292,6 +1545,31 @@ local function bossStep()
             return
         end
 
+        if now - B.start > BOSS_TIMEOUT then
+            warn("[Seoul Hub] Boss fight timed out")
+            B.failed = true
+            B.stage = "completed"
+            return
+        end
+
+        -- mobs that spawn during the fight are killed first
+        if boss and isAlive(boss) and root then
+            local add, dist = nextAdd(root.Position, now)
+            if add then
+                B.fightingAdds = true
+                attackAdd(add, root, dist, now)
+                return
+            elseif B.fightingAdds then
+                B.fightingAdds = false
+                dbg("spawned mobs defeated -> back to the boss")
+                pcall(function() root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0) end)
+                task.wait(TELEPORT_SLEEP)
+                B.engaged = false -- re-send the attack order on the boss
+                B.lastTry = 0
+                return
+            end
+        end
+
         -- send the attack order (retry until the pack exists), re-send now and then
         if not B.engaged then
             if now - B.lastTry >= 1 then
@@ -1321,11 +1599,6 @@ local function bossStep()
             end
         end
 
-        if now - B.start > BOSS_TIMEOUT then
-            warn("[Seoul Hub] Boss fight timed out")
-            B.failed = true
-            B.stage = "completed"
-        end
         return
     end
 
