@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.2",
+    Title = "v2.3",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -413,7 +413,13 @@ local MapEnemies = {
         { "Alien Warrior", "alien2" },
         { "Alien Brute",   "alien3" },
     },
-    pirate = {},
+    pirate = {
+        { "Marine Grunt",      "marine_grunt" },
+        { "Marine Medic",      "marine_medic" },
+        { "Marine Rifleman",   "marine_rifleman" },
+        { "Marine Cannoneer",  "marine_cannoneer" },
+        { "Marine Officer",    "marine_officer" },
+    },
     ninja  = {},
     city   = {},
 }
