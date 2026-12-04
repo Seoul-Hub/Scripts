@@ -441,8 +441,7 @@ local MapEnemies = {
         { "Weeping Bud",     "weeping_bud" },
         { "Malformed Curse", "malformed_curse" },
         { "Spirit User",     "spirit_user" },
-        -- workspace.Maps.city.Enemies.VeilVessels.veil_vessel_1 / 2 / 3
-        { "Veil Vessel 1",   "veil_vessel_1" },
+        { "Veil Vessel 1",   "veil_vessel_1" }, -- workspace.Maps.city.Enemies.VeilVessels
         { "Veil Vessel 2",   "veil_vessel_2" },
         { "Veil Vessel 3",   "veil_vessel_3" },
     },
@@ -534,13 +533,16 @@ local NEAR_RADIUS = 5         -- studs: an unselected enemy this close to the ta
 local ENGAGE_SLEEP = 0.8      -- sleep after teleporting, before looking for the remote and engaging
 
 -- Targets that are attacked even when an unselected enemy stands within NEAR_RADIUS studs
--- (Alien Brute, Jonin). Every other selected enemy is skipped in that case.
+-- (Alien Brute, Jonin, Veil Vessels). Every other selected enemy is skipped in that case.
 local IGNORE_NEARBY = {
     alien3 = true,           -- Alien Brute
     fire_jonin = true,       -- Jonin (all four)
     lightning_jonin = true,
     nature_jonin = true,
     water_jonin = true,
+    veil_vessel_1 = true,    -- Veil Vessels (they stand close together)
+    veil_vessel_2 = true,
+    veil_vessel_3 = true,
 }
 
 -- Where the enemies live: "Enemies" folder -> workspace:GetChildren()[70] (if it is a Folder) -> workspace itself
@@ -554,14 +556,14 @@ local function getEnemiesRoot()
     return workspace
 end
 
--- Extra places where enemies live (outside the normal enemies root):
--- workspace.Maps.city.Enemies.VeilVessels (veil_vessel_1 / 2 / 3)
+-- Extra folders (outside the main enemies root) that also hold farmable enemies
+-- workspace.Maps.city.Enemies.VeilVessels.veil_vessel_1 / _2 / _3
 local function getExtraEnemyRoots()
     local roots = {}
     local maps = workspace:FindFirstChild("Maps")
     local city = maps and maps:FindFirstChild("city")
-    local cityEnemies = city and city:FindFirstChild("Enemies")
-    local veil = cityEnemies and cityEnemies:FindFirstChild("VeilVessels")
+    local enemies = city and city:FindFirstChild("Enemies")
+    local veil = enemies and enemies:FindFirstChild("VeilVessels")
     if veil then table.insert(roots, veil) end
     return roots
 end
@@ -583,8 +585,9 @@ local function isSkipped(model)
     return true
 end
 
--- Collect selected enemies (checks the root and one level of sub folders), sorted by distance
+-- Collect selected enemies (checks the root, the extra folders and one level of sub folders), sorted by distance
 local function collectEnemies(fromPos)
+    local root = getEnemiesRoot()
     local found = {}
 
     local function consider(inst)
@@ -601,8 +604,13 @@ local function collectEnemies(fromPos)
         end
     end
 
-    local function scan(root)
-        for _, child in ipairs(root:GetChildren()) do
+    local roots = { root }
+    for _, extra in ipairs(getExtraEnemyRoots()) do
+        table.insert(roots, extra)
+    end
+
+    for _, r in ipairs(roots) do
+        for _, child in ipairs(r:GetChildren()) do
             consider(child)
             if child:IsA("Folder") then
                 for _, sub in ipairs(child:GetChildren()) do
@@ -610,11 +618,6 @@ local function collectEnemies(fromPos)
                 end
             end
         end
-    end
-
-    scan(getEnemiesRoot())
-    for _, extra in ipairs(getExtraEnemyRoots()) do
-        scan(extra)
     end
 
     table.sort(found, function(a, b) return a.dist < b.dist end)
@@ -629,11 +632,11 @@ local function collectForeign()
     local strict = (root == workspace)
     local found = {}
 
-    local function consider(inst, isStrict)
+    local function consider(inst)
         if not inst:IsA("Model") then return end
         if State.TargetNames[inst.Name] then return end
         if Players:GetPlayerFromCharacter(inst) then return end
-        if isStrict and not KnownEnemyNames[inst.Name] then return end
+        if strict and not KnownEnemyNames[inst.Name] then return end
         if not isAlive(inst) then return end
 
         local ok, pivot = pcall(function() return inst:GetPivot() end)
@@ -642,21 +645,28 @@ local function collectForeign()
         end
     end
 
-    local function scan(scanRoot, isStrict)
-        for _, child in ipairs(scanRoot:GetChildren()) do
-            consider(child, isStrict)
-            if child:IsA("Folder") then
-                for _, sub in ipairs(child:GetChildren()) do
-                    consider(sub, isStrict)
+    for _, child in ipairs(root:GetChildren()) do
+        consider(child)
+        if child:IsA("Folder") then
+            for _, sub in ipairs(child:GetChildren()) do
+                consider(sub)
+            end
+        end
+    end
+
+    -- unselected Veil Vessels count as nearby enemies too
+    for _, extra in ipairs(getExtraEnemyRoots()) do
+        for _, child in ipairs(extra:GetChildren()) do
+            if child:IsA("Model") and KnownEnemyNames[child.Name]
+                and not State.TargetNames[child.Name] and isAlive(child) then
+                local ok, pivot = pcall(function() return child:GetPivot() end)
+                if ok then
+                    table.insert(found, { model = child, name = child.Name, pos = pivot.Position })
                 end
             end
         end
     end
 
-    scan(root, strict)
-    for _, extra in ipairs(getExtraEnemyRoots()) do
-        scan(extra, false)
-    end
     return found
 end
 
