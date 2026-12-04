@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.7",
+    Title = "v2.8",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -458,7 +458,34 @@ end
 -- Not in the Select Enemies list, but still a known mob (counts as an unselected enemy nearby)
 KnownEnemyNames["marine_lieutenant"] = true
 
--- Which map is the player standing in? = the map whose Waypoints.spawn is closest
+-- Which map is the player standing in? = the map whose spawn point is closest.
+-- Spawn points live in workspace.Maps.<id>.Waypoints: "spawn" (most maps), "WorldSpawn" (ninja).
+local SPAWN_NAMES = { "spawn", "WorldSpawn" }
+
+-- every spawn position of one map (known names first, then anything with "spawn" in its name)
+local function getSpawnPositions(map)
+    local positions = {}
+    local waypoints = map and map:FindFirstChild("Waypoints")
+    if not waypoints then return positions end
+
+    local seen = {}
+    local function add(inst)
+        if inst and not seen[inst] then
+            seen[inst] = true
+            local pos = getInstancePos(inst)
+            if pos then table.insert(positions, pos) end
+        end
+    end
+
+    for _, name in ipairs(SPAWN_NAMES) do
+        add(waypoints:FindFirstChild(name))
+    end
+    for _, child in ipairs(waypoints:GetChildren()) do
+        if child.Name:lower():find("spawn") then add(child) end
+    end
+    return positions
+end
+
 local function detectMap()
     local ok, result = pcall(function()
         local maps = workspace:FindFirstChild("Maps")
@@ -468,11 +495,7 @@ local function detectMap()
 
         local best, bestDist
         for _, mapId in ipairs(MapOrder) do
-            local map = maps:FindFirstChild(mapId)
-            local waypoints = map and map:FindFirstChild("Waypoints")
-            local spawn = waypoints and waypoints:FindFirstChild("spawn")
-            local pos = getInstancePos(spawn)
-            if pos then
+            for _, pos in ipairs(getSpawnPositions(maps:FindFirstChild(mapId))) do
                 local dist = (pos - root.Position).Magnitude
                 if not bestDist or dist < bestDist then
                     best, bestDist = mapId, dist
