@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.9",
+    Title = "v3.0",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -1005,6 +1005,14 @@ local PRIORITY_TIMEOUT = 90   -- priority mobs (marine_phone, marine_lieutenant)
 local BossModelByMap = {
     alien  = "alien_boss",
     pirate = "marine_captain",
+    ninja  = "snake_ninja",
+}
+
+-- Display names (notifications)
+local BossDisplayByModel = {
+    alien_boss     = "Alien Boss",
+    marine_captain = "Marine Captain",
+    snake_ninja    = "Snake Ninja",
 }
 local BossModelNames, BossMapByModel = {}, {}
 for mapId, modelName in pairs(BossModelByMap) do
@@ -1022,6 +1030,21 @@ local PRIORITY_ENEMIES = {
     marine_phone      = 1,
     marine_lieutenant = 2,
 }
+
+-- Snake Ninja (workspace.snake_ninja): the fire / lightning / nature / water coffins spawn as enemies
+-- during the fight. Order while fighting Snake Ninja:  1) coffins   2) the boss   3) the other enemies
+local SNAKE_NINJA = "snake_ninja"
+local SNAKE_NINJA_ENEMIES_BEFORE_BOSS = false -- true = ninja-map enemies are killed before the boss (coffins stay first)
+
+local function isCoffinName(name)
+    return name:lower():find("coffin", 1, true) ~= nil -- fire_coffin, lightning_coffin, nature_coffin, water_coffin
+end
+
+-- attack order of the mobs spawned during a boss fight (lower = first)
+local function priorityRank(name)
+    if isCoffinName(name) then return 0 end
+    return PRIORITY_ENEMIES[name] or math.huge
+end
 
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 
@@ -1421,10 +1444,11 @@ connectNetworkEvent("MatchResults_Open", function()
 end)
 
 -- Next mob to kill before the boss (nil when there is none):
+--   0) coffins (Snake Ninja), nearest first
 --   1) PRIORITY_ENEMIES (marine_phone, then marine_lieutenant) wherever they are, nearest first
 --   2) known enemies of the maps (MapEnemies, like Auto Farm, e.g. Marine Lieutenant)
 --   3) any other enemy that spawned after the fight started
-local function nextAdd(fromPos, now)
+local function nextAdd(fromPos, now, onlyCoffins)
     local B = State.Boss
     local rootInst = getEnemiesRoot()
     local best, bestDist, bestRank
@@ -1433,10 +1457,11 @@ local function nextAdd(fromPos, now)
         if not inst or not inst:IsA("Model") then return end
         if inst == B.model or B.addDropped[inst] then return end
         if isBossName(inst.Name) then return end
+        if onlyCoffins and not isCoffinName(inst.Name) then return end
         if Players:GetPlayerFromCharacter(inst) then return end
         if not isAlive(inst) then return end
 
-        local rank = PRIORITY_ENEMIES[inst.Name] or math.huge
+        local rank = priorityRank(inst.Name)
         local priority = rank < math.huge
         local known = priority or KnownEnemyNames[inst.Name] == true
 
@@ -1488,6 +1513,9 @@ local function nextAdd(fromPos, now)
     end
     for name in pairs(PRIORITY_ENEMIES) do
         consider(workspace:FindFirstChild(name)) -- in case the enemies root is not where they live
+    end
+    for _, child in ipairs(workspace:GetChildren()) do
+        if isCoffinName(child.Name) then consider(child) end -- coffins can spawn straight in workspace
     end
     return best, bestDist
 end
@@ -1614,8 +1642,10 @@ local function bossStep()
         end
 
         -- mobs that spawn during the fight are killed first
+        -- (Snake Ninja: only the coffins come before the boss, the other enemies come after it)
         if boss and isAlive(boss) and root then
-            local add, dist = nextAdd(root.Position, now)
+            local onlyCoffins = boss.Name == SNAKE_NINJA and not SNAKE_NINJA_ENEMIES_BEFORE_BOSS
+            local add, dist = nextAdd(root.Position, now, onlyCoffins)
             if add then
                 B.fightingAdds = true
                 attackAdd(add, root, dist, now)
@@ -1732,7 +1762,8 @@ local function bossStep()
             B.notified = true
             WindUI:Notify({
                 Title = "Auto Boss",
-                Content = B.failed and "Boss run ended without a clear result." or "Boss completed!",
+                Content = B.failed and "Boss run ended without a clear result."
+                    or ("Boss completed!" .. ((B.model and BossDisplayByModel[B.model.Name]) and (" (" .. BossDisplayByModel[B.model.Name] .. ")") or "")),
                 Duration = 3,
                 Icon = "check",
             })
