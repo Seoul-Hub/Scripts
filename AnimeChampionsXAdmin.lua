@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.3",
+    Title = "v2.4",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -419,6 +419,7 @@ local MapEnemies = {
         { "Marine Rifleman",   "marine_rifleman" },
         { "Marine Cannoneer",  "marine_cannoneer" },
         { "Marine Officer",    "marine_officer" },
+        { "Marine Lieutenant", "marine_lieutenant" },
     },
     ninja  = {},
     city   = {},
@@ -954,6 +955,27 @@ local INTRO_FALLBACK = 12     -- boss place: wait this long for EnemySpawnIntroA
 local ADD_REENGAGE = 4        -- seconds between attack orders on a mob that spawned during the boss fight
 local ADD_TIMEOUT = 40        -- give up on one spawned mob after this many seconds
 local ADD_SEEN_GRACE = 3      -- a new model needs an ECS entity within this many seconds to count as an enemy
+local PRIORITY_TIMEOUT = 90   -- priority mobs (marine_phone) are chased longer than normal spawned mobs
+
+-- Boss model in workspace per map (alien -> alien_boss, pirate -> marine_captain "Marine Captain")
+local BossModelByMap = {
+    alien  = "alien_boss",
+    pirate = "marine_captain",
+}
+local BossModelNames, BossMapByModel = {}, {}
+for mapId, modelName in pairs(BossModelByMap) do
+    BossModelNames[modelName] = true
+    BossMapByModel[modelName] = mapId
+end
+
+local function isBossName(name)
+    return BossModelNames[name] == true or name:match("_boss$") ~= nil
+end
+
+-- IMPORTANT mobs: attacked before everything else during a boss fight, even before the boss itself
+local PRIORITY_ENEMIES = {
+    marine_phone = true,
+}
 
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 
@@ -1184,7 +1206,7 @@ local function findChest()
 end
 
 local function bossIdOf(model)
-    return model.Name:match("^(.+)_boss$")
+    return BossMapByModel[model.Name] or model.Name:match("^(.+)_boss$")
 end
 
 -- workspace.<id>_boss : the selected map first, any "_boss" model otherwise
@@ -1200,14 +1222,14 @@ local function findBoss()
     end
 
     if State.BossMap ~= "" then
-        local preferred = workspace:FindFirstChild(State.BossMap .. "_boss")
+        local preferred = workspace:FindFirstChild(BossModelByMap[State.BossMap] or (State.BossMap .. "_boss"))
         if preferred and preferred:IsA("Model") and preferred ~= B.lastModel and isAlive(preferred) then
             return preferred
         end
     end
 
     for _, child in ipairs(workspace:GetChildren()) do
-        if child:IsA("Model") and child.Name:match("_boss$") and child ~= B.lastModel and isAlive(child) then
+        if child:IsA("Model") and isBossName(child.Name) and child ~= B.lastModel and isAlive(child) then
             return child
         end
     end
@@ -1258,7 +1280,7 @@ connectNetworkEvent("PlayEffect", function(arg1, effectName, arg3, info, anim)
     local parentName
     if typeof(anim) == "Instance" and anim.Parent then parentName = anim.Parent.Name end
 
-    if parentName and not parentName:lower():find("boss") then return end -- normal mob spawn
+    if parentName and not isBossName(parentName) and not parentName:lower():find("boss") then return end -- normal mob spawn
 
     State.Intro.at = tick()
     State.Intro.boss = parentName
@@ -1352,34 +1374,44 @@ connectNetworkEvent("MatchResults_Open", function()
     end
 end)
 
--- Nearest living mob that spawned during the boss fight (nil when there is none)
+-- Next mob to kill before the boss (nil when there is none):
+--   1) PRIORITY_ENEMIES (marine_phone) wherever they are, nearest first
+--   2) known enemies of the maps (MapEnemies, like Auto Farm, e.g. Marine Lieutenant)
+--   3) any other enemy that spawned after the fight started
 local function nextAdd(fromPos, now)
     local B = State.Boss
     local rootInst = getEnemiesRoot()
-    local best, bestDist
+    local best, bestDist, bestPriority
 
     local function consider(inst)
-        if not inst:IsA("Model") then return end
-        if inst == B.model or B.baseline[inst] or B.addDropped[inst] then return end
-        if inst.Name:match("_boss$") then return end
+        if not inst or not inst:IsA("Model") then return end
+        if inst == B.model or B.addDropped[inst] then return end
+        if isBossName(inst.Name) then return end
         if Players:GetPlayerFromCharacter(inst) then return end
         if not isAlive(inst) then return end
 
-        -- a real enemy has an ECS entity (without the game modules: a Humanoid)
-        local isEnemy = entityOfModel(inst) ~= nil
-        if not isEnemy and not Mods.Ready and inst:FindFirstChildOfClass("Humanoid") then isEnemy = true end
-        if not isEnemy then
-            local first = B.addSeen[inst]
-            if not first then
-                B.addSeen[inst] = now
-            elseif now - first > ADD_SEEN_GRACE then
-                B.addDropped[inst] = true -- effect / prop model, not an enemy
+        local priority = PRIORITY_ENEMIES[inst.Name] == true
+        local known = priority or KnownEnemyNames[inst.Name] == true
+
+        if not known then
+            if B.baseline[inst] then return end -- was already there when the fight started
+
+            -- a real enemy has an ECS entity (without the game modules: a Humanoid)
+            local isEnemy = entityOfModel(inst) ~= nil
+            if not isEnemy and not Mods.Ready and inst:FindFirstChildOfClass("Humanoid") then isEnemy = true end
+            if not isEnemy then
+                local first = B.addSeen[inst]
+                if not first then
+                    B.addSeen[inst] = now
+                elseif now - first > ADD_SEEN_GRACE then
+                    B.addDropped[inst] = true -- effect / prop model, not an enemy
+                end
+                return
             end
-            return
         end
 
         local state = B.addState[inst]
-        if state and now - state.start > ADD_TIMEOUT then
+        if state and now - state.start > (priority and PRIORITY_TIMEOUT or ADD_TIMEOUT) then
             B.addDropped[inst] = true
             return
         end
@@ -1387,8 +1419,17 @@ local function nextAdd(fromPos, now)
         local ok, pivot = pcall(function() return inst:GetPivot() end)
         if not ok then return end
         local dist = (pivot.Position - fromPos).Magnitude
-        if not bestDist or dist < bestDist then
-            best, bestDist = inst, dist
+
+        local better
+        if not best then
+            better = true
+        elseif priority ~= bestPriority then
+            better = priority
+        else
+            better = dist < bestDist
+        end
+        if better then
+            best, bestDist, bestPriority = inst, dist, priority
         end
     end
 
@@ -1397,6 +1438,9 @@ local function nextAdd(fromPos, now)
         if child:IsA("Folder") then
             for _, sub in ipairs(child:GetChildren()) do consider(sub) end
         end
+    end
+    for name in pairs(PRIORITY_ENEMIES) do
+        consider(workspace:FindFirstChild(name)) -- in case the enemies root is not where they live
     end
     return best, bestDist
 end
