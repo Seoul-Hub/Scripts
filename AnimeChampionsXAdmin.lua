@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.4",
+    Title = "v2.5",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -955,7 +955,7 @@ local INTRO_FALLBACK = 12     -- boss place: wait this long for EnemySpawnIntroA
 local ADD_REENGAGE = 4        -- seconds between attack orders on a mob that spawned during the boss fight
 local ADD_TIMEOUT = 40        -- give up on one spawned mob after this many seconds
 local ADD_SEEN_GRACE = 3      -- a new model needs an ECS entity within this many seconds to count as an enemy
-local PRIORITY_TIMEOUT = 90   -- priority mobs (marine_phone) are chased longer than normal spawned mobs
+local PRIORITY_TIMEOUT = 90   -- priority mobs (marine_phone, marine_lieutenant) are chased longer than normal spawned mobs
 
 -- Boss model in workspace per map (alien -> alien_boss, pirate -> marine_captain "Marine Captain")
 local BossModelByMap = {
@@ -972,9 +972,11 @@ local function isBossName(name)
     return BossModelNames[name] == true or name:match("_boss$") ~= nil
 end
 
--- IMPORTANT mobs: attacked before everything else during a boss fight, even before the boss itself
+-- IMPORTANT mobs: attacked before everything else during a boss fight, even before the boss itself.
+-- The number is the order (1 = first): marine_phone, then marine_lieutenant, then the other mobs.
 local PRIORITY_ENEMIES = {
-    marine_phone = true,
+    marine_phone      = 1,
+    marine_lieutenant = 2,
 }
 
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
@@ -1375,13 +1377,13 @@ connectNetworkEvent("MatchResults_Open", function()
 end)
 
 -- Next mob to kill before the boss (nil when there is none):
---   1) PRIORITY_ENEMIES (marine_phone) wherever they are, nearest first
+--   1) PRIORITY_ENEMIES (marine_phone, then marine_lieutenant) wherever they are, nearest first
 --   2) known enemies of the maps (MapEnemies, like Auto Farm, e.g. Marine Lieutenant)
 --   3) any other enemy that spawned after the fight started
 local function nextAdd(fromPos, now)
     local B = State.Boss
     local rootInst = getEnemiesRoot()
-    local best, bestDist, bestPriority
+    local best, bestDist, bestRank
 
     local function consider(inst)
         if not inst or not inst:IsA("Model") then return end
@@ -1390,7 +1392,8 @@ local function nextAdd(fromPos, now)
         if Players:GetPlayerFromCharacter(inst) then return end
         if not isAlive(inst) then return end
 
-        local priority = PRIORITY_ENEMIES[inst.Name] == true
+        local rank = PRIORITY_ENEMIES[inst.Name] or math.huge
+        local priority = rank < math.huge
         local known = priority or KnownEnemyNames[inst.Name] == true
 
         if not known then
@@ -1423,13 +1426,13 @@ local function nextAdd(fromPos, now)
         local better
         if not best then
             better = true
-        elseif priority ~= bestPriority then
-            better = priority
+        elseif rank ~= bestRank then
+            better = rank < bestRank
         else
             better = dist < bestDist
         end
         if better then
-            best, bestDist, bestPriority = inst, dist, priority
+            best, bestDist, bestRank = inst, dist, rank
         end
     end
 
