@@ -87,9 +87,6 @@ local State = {
     -- Graphics
     AntiLag = false,
 
-    -- Debug
-    Debug = false,
-
     -- Menu / Config
     ToggleKey = "K",
     ConfigName = "",
@@ -139,37 +136,6 @@ local function normalizeList(option)
     return out
 end
 
--- readable one-line dump of a value (depth limited)
-local function serialize(v, depth)
-    depth = depth or 0
-    local t = type(v)
-    if t == "table" then
-        if depth >= 4 then return "{...}" end
-        local parts, n = {}, 0
-        for k, val in pairs(v) do
-            n += 1
-            if n > 25 then
-                table.insert(parts, "...")
-                break
-            end
-            table.insert(parts, "[" .. tostring(k) .. "]=" .. serialize(val, depth + 1))
-        end
-        return "{" .. table.concat(parts, ", ") .. "}"
-    elseif t == "string" then
-        return ("%q"):format(#v > 80 and (v:sub(1, 80) .. "...") or v)
-    end
-    return tostring(v)
-end
-
--- Debug console output (Misc > Debug Mode). Every debug line goes through dbg().
-local function dbg(...)
-    if not State.Debug then return end
-    local args = table.pack(...)
-    local parts = {}
-    for i = 1, args.n do parts[i] = tostring(args[i]) end
-    print("[Seoul Hub][debug] " .. table.concat(parts, " "))
-end
-
 -- Connects to ReplicatedStorage.Network.<name>.OnClientEvent (waits for it to exist)
 local function connectNetworkEvent(name, handler)
     task.spawn(function()
@@ -179,7 +145,6 @@ local function connectNetworkEvent(name, handler)
         end)
         if ok and remote then
             table.insert(State.Connections, remote.OnClientEvent:Connect(handler))
-            dbg("listening to Network." .. name)
         else
             warn("[Seoul Hub] Network event not found: " .. name)
         end
@@ -188,7 +153,8 @@ end
 
 local function getNetworkRemote(name)
     local net = ReplicatedStorage:FindFirstChild("Network")
-    return net and net:FindFirstChild(name)
+    if not net then return nil end
+    return net:FindFirstChild(name) or net:FindFirstChild(name, true)
 end
 
 -- Waits (retries) until a remote exists in ReplicatedStorage.Network
@@ -220,7 +186,6 @@ local function queueReload()
 
     State.Queued = true
     queue(("loadstring(game:HttpGet(%q))()"):format(SCRIPT_URL))
-    dbg("queued the script reload for the next teleport")
 end
 
 -- Position of a Part / Model / Attachment / Folder (nil if it has none)
@@ -328,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.0",
+    Title = "v2.1",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -410,7 +375,7 @@ Home:Paragraph({
 
 Home:Paragraph({
     Title = "Features",
-    Desc = "• Auto Farm (enemy list follows the map you are in)\n• Auto Boss (returns to the overworld after each boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Debug Mode (prints everything to the console)\n• Save, load and auto-load configs",
+    Desc = "• Auto Farm (enemy list follows the map you are in)\n• Auto Boss (returns to the overworld after each boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
 })
 
 Home:Paragraph({
@@ -662,7 +627,6 @@ local function loadMods(timeout)
         Mods.World, Mods.Components, Mods.Packs, Mods.Replicator, Mods.Query = World, Components, Packs, Replicator, query
     end)
     Mods.Ready = ok and Mods.Query ~= nil
-    if not Mods.Ready then dbg("loadMods failed: " .. tostring(err)) end
     return Mods.Ready
 end
 
@@ -674,7 +638,6 @@ if not Mods.Ready then
             loadMods(5)
             if not Mods.Ready then task.wait(2) end
         end
-        if Mods.Ready then dbg("game modules loaded") end
     end)
 end
 
@@ -710,7 +673,6 @@ local function engagePack(pack)
 
     local remote = waitNetworkRemote("EngagePack", 3)
     if not remote then
-        dbg("EngagePack remote not found")
         return false
     end
 
@@ -726,8 +688,11 @@ local function engagePack(pack)
     end
     if not id then return false end
 
-    dbg("EngagePack ->", tostring(id))
-    remote:FireServer(id)
+    if remote:IsA("RemoteFunction") then
+        task.spawn(function() pcall(function() remote:InvokeServer(id) end) end)
+    else
+        remote:FireServer(id)
+    end
     return true
 end
 
@@ -751,18 +716,30 @@ end
 local function attackEnemy(model)
     local entity = entityOfModel(model)
     if not entity then
-        dbg("attackEnemy: no ECS entity for", model.Name, "(modules ready: " .. tostring(Mods.Ready) .. ")")
     else
         local okPack, pack = pcall(function() return Mods.Packs.packOf(entity) end)
         if okPack and pack and engagePack(pack) then
             return true
         end
-        dbg("attackEnemy: no pack for", model.Name, "-> engaging the entity itself")
         if engagePack(entity) then
             return true
         end
     end
     return firePrompts(model)
+end
+
+local ENGAGE_RETRY_TIME = 12   -- keep trying to find the remote / pack and engage for this many seconds
+local REENGAGE_INTERVAL = 8    -- no kill yet: send the attack order again every N seconds
+
+-- Retries the attack order until it was sent (remote found, pack / entity replicated) or the time is up
+local function engageWithRetry(model, timeout)
+    local deadline = tick() + (timeout or ENGAGE_RETRY_TIME)
+    repeat
+        if not State.Running or not isAlive(model) then return false end
+        if attackEnemy(model) then return true end
+        task.wait(0.5)
+    until tick() >= deadline
+    return false
 end
 
 ----------------------------------------------------------------
@@ -778,7 +755,6 @@ local function claimDrops(drops)
     for _, drop in pairs(drops) do
         if type(drop) == "table" and type(drop.id) == "string" and not Claimed[drop.id] then
             Claimed[drop.id] = true
-            dbg("ClaimDrop", drop.id)
             pcall(function() remote:FireServer(drop.id) end)
             any = true
         end
@@ -791,7 +767,6 @@ connectNetworkEvent("KillXP_Gained", function()
     local fight = State.Fight
     if not fight then return end
 
-    dbg("KillXP_Gained | fight:", fight.name, fight.isBoss and "(boss)" or "")
     fight.killed = true
     fight.killAt = tick()
     fight.dropsSinceKill = false
@@ -813,7 +788,6 @@ connectNetworkEvent("AwardDrops", function(drops)
     local fight = State.Fight
     if not fight or type(drops) ~= "table" then return end
 
-    dbg("AwardDrops | fight: " .. tostring(fight.name) .. ", killed=" .. tostring(fight.killed) .. ", boss=" .. tostring(fight.isBoss == true))
     if fight.killed or fight.isBoss then
         if claimDrops(drops) then
             fight.dropsSinceKill = true
@@ -844,7 +818,6 @@ local function fightFinished(fight)
 end
 
 local function endFight()
-    dbg("fight ended:", State.Fight and State.Fight.name or "?")
     -- next enemy type in the rotation
     local count = #State.TypeOrder
     if count > 0 then
@@ -866,6 +839,12 @@ local function farmStep()
         if fightFinished(fight) or tick() - fight.start > ENGAGE_TIMEOUT then
             endFight()
         else
+            -- no kill yet: the first attack order may have been ignored, send it again now and then
+            if not fight.killed and isAlive(fight.model)
+                and tick() - (fight.lastAttack or fight.start) >= REENGAGE_INTERVAL then
+                fight.lastAttack = tick()
+                attackEnemy(fight.model)
+            end
             return
         end
     end
@@ -879,7 +858,6 @@ local function farmStep()
 
     local target = pickTarget(enemies, foreign)
     if not target then return end
-    dbg("AutoFarm target:", target.name, string.format("(%.0f studs, %d candidates, %d unselected nearby)", target.dist, #enemies, #foreign))
 
     -- teleport to the target, then sleep before attacking
     if target.dist > TELEPORT_MIN_DIST then
@@ -890,7 +868,6 @@ local function farmStep()
         if not isAlive(target.model) then return end
         local okP, pivot = pcall(function() return target.model:GetPivot() end)
         if okP and hasForeignNearby(pivot.Position, collectForeign()) then
-            dbg("skipping", target.name, "(unselected enemy nearby)")
             State.Skipped[target.model] = tick()
             return
         end
@@ -908,11 +885,19 @@ local function farmStep()
         pending = nil,
     }
 
-    -- attack once
-    if not attackEnemy(target.model) then
-        State.Fight = nil
+    -- attack: retry until the remote is found and the order is sent
+    if engageWithRetry(target.model, ENGAGE_RETRY_TIME) then
+        local f = State.Fight
+        if f and f.model == target.model then
+            f.lastAttack = tick()
+            f.start = tick() -- the fight timeout starts once we are engaged
+        end
+    else
+        if State.Fight and State.Fight.model == target.model then
+            State.Fight = nil
+        end
         State.Skipped[target.model] = tick()
-        warn("[Seoul Hub] Could not attack " .. target.name .. " (no pack / EngagePack failed), skipping it")
+        warn("[Seoul Hub] Could not engage " .. target.name .. " (remote / pack not found), skipping it for a while")
     end
 end
 
@@ -997,7 +982,6 @@ local function clickAnywhere()
         local inset = GuiService:GetGuiInset()
         x = el.AbsolutePosition.X + el.AbsoluteSize.X / 2
         y = el.AbsolutePosition.Y + el.AbsoluteSize.Y / 2 + inset.Y
-        dbg("click target: \"" .. tostring(el.Text) .. "\" (" .. el:GetFullName() .. ")")
 
         if el:IsA("TextButton") and firesignal then
             pcall(function() firesignal(el.MouseButton1Click) end)
@@ -1007,7 +991,6 @@ local function clickAnywhere()
         local cam = workspace.CurrentCamera
         local size = cam and cam.ViewportSize or Vector2.new(800, 600)
         x, y = size.X * CLICK_FALLBACK.X, size.Y * CLICK_FALLBACK.Y
-        dbg(string.format("click target: fallback (%.0f, %.0f)", x, y))
     end
 
     pcall(function()
@@ -1026,7 +1009,6 @@ end
 -- (this is how we can learn where the chest id comes from)
 local SeenIds = {}       -- { id, src (event name), path (where inside the args), at, count }
 local SnifferStarted = false
-local DEBUG_EVENT_SKIP = {} -- add noisy event names here, e.g. DEBUG_EVENT_SKIP.SomeSpamEvent = true
 
 local function scanForIds(value, src, depth, path)
     if type(value) == "string" then
@@ -1061,25 +1043,13 @@ local function startSniffer()
             if not remote:IsA("RemoteEvent") then return end
 
             table.insert(State.Connections, remote.OnClientEvent:Connect(function(...)
-                if not State.Running then return end
-                local debugOn = State.Debug
-                if not (debugOn or State.AutoBoss) then return end
-                local args = table.pack(...)
-
-                -- debug mode: log every event the server sends us
-                if debugOn and not DEBUG_EVENT_SKIP[remote.Name] then
-                    local parts = {}
-                    for i = 1, args.n do parts[i] = serialize(args[i]) end
-                    local text = table.concat(parts, ", ")
-                    if #text > 400 then text = text:sub(1, 400) .. "..." end
-                    dbg("<- " .. remote.Name .. "(" .. text .. ")")
-                end
+                if not (State.Running and State.AutoBoss) then return end
+                if remote.Name == "AwardDrops" then return end
 
                 -- boss runs: remember every UUID (chest id candidates)
-                if State.AutoBoss and remote.Name ~= "AwardDrops" then
-                    for i = 1, args.n do
-                        scanForIds(args[i], remote.Name, 0, "arg" .. i)
-                    end
+                local args = table.pack(...)
+                for i = 1, args.n do
+                    scanForIds(args[i], remote.Name, 0, "arg" .. i)
                 end
             end))
         end
@@ -1169,14 +1139,13 @@ local function openChest(chest, attempt)
     local cands = chestCandidates(chest)
     if #cands == 0 then
         if attempt == 1 then
-            warn("[Seoul Hub] No chest id found. Turn on Debug Mode (Misc tab) and check the console.")
+            warn("[Seoul Hub] No chest id found.")
         end
         -- last resort: a prompt on the chest
         return chest and firePrompts(chest) or false
     end
 
     local pick = cands[((attempt - 1) % #cands) + 1]
-    dbg("OpenChest attempt " .. attempt .. "/" .. OPEN_MAX_TRIES .. ": id=" .. tostring(pick.id) .. " from " .. pick.src .. " (" .. #cands .. " candidate(s))")
     pcall(function() remote:FireServer(pick.id) end)
     return true
 end
@@ -1240,11 +1209,7 @@ local function enterBossGate(id)
             return
         end
 
-        dbg("ChallengeBoss:InvokeServer(" .. tostring(id) .. ")")
         local packed = table.pack(pcall(function() return remote:InvokeServer(id) end))
-        local parts = {}
-        for i = 2, packed.n do parts[#parts + 1] = serialize(packed[i]) end
-        dbg("ChallengeBoss(" .. tostring(id) .. ") -> ok=" .. tostring(packed[1]) .. ", result=" .. table.concat(parts, ", "))
 
         if not packed[1] then
             B.enterAt = tick() - GATE_COOLDOWN + 3 -- call errored: retry in ~3s
@@ -1256,11 +1221,9 @@ end
 -- The queued script reloads there and (with Auto Boss on) enters the gate again.
 local function returnToOverworld()
     queueReload()
-    dbg("Returning to the overworld: TeleportService:Teleport(" .. LOBBY_PLACE .. ")")
     local ok, err = pcall(function()
         TeleportService:Teleport(LOBBY_PLACE, LocalPlayer)
     end)
-    dbg("Teleport call finished | ok=" .. tostring(ok) .. (ok and "" or (", error=" .. tostring(err))))
     if not ok then
         warn("[Seoul Hub] Teleport to the overworld failed: " .. tostring(err))
     end
@@ -1276,7 +1239,6 @@ connectNetworkEvent("PlayEffect", function(arg1, effectName, arg3, info, anim)
     -- the animation sits in Animations.movement.<boss id>_boss, regular mobs use another folder
     local parentName
     if typeof(anim) == "Instance" and anim.Parent then parentName = anim.Parent.Name end
-    dbg("PlayEffect EnemySpawnIntroAnimation | anim parent=" .. tostring(parentName) .. " | id=" .. tostring(type(info) == "table" and info.id or nil))
 
     if parentName and not parentName:lower():find("boss") then return end -- normal mob spawn
 
@@ -1333,7 +1295,6 @@ connectNetworkEvent("ResourcesGet_Show", function(items, info)
     if not State.AutoBoss then return end
     local B = State.Boss
     local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
-    dbg("ResourcesGet_Show | popupId=" .. popupId .. " | stage=" .. B.stage)
 
     if (B.stage == "opening" or B.stage == "chest") and popupId:find("^chest:") then
         B.rewardShown = true
@@ -1347,7 +1308,6 @@ connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
     if not State.AutoBoss then return end
     local B = State.Boss
     local o = tostring(outcome):lower()
-    dbg("MatchResults_OutcomeBanner: " .. o .. " (boss stage: " .. B.stage .. ")")
 
     if o == "victory" then
         if B.stage == "fighting" then
@@ -1369,7 +1329,6 @@ end)
 connectNetworkEvent("MatchResults_Open", function()
     if not State.AutoBoss then return end
     local B = State.Boss
-    dbg("MatchResults_Open received (boss stage: " .. B.stage .. ")")
     if B.stage == "opening" then
         B.opened = true
     end
@@ -1403,7 +1362,6 @@ local function nextAdd(fromPos, now)
 
         local state = B.addState[inst]
         if state and now - state.start > ADD_TIMEOUT then
-            dbg("mob", inst.Name, "timed out, back to the boss")
             B.addDropped[inst] = true
             return
         end
@@ -1432,7 +1390,6 @@ local function attackAdd(add, root, dist, now)
     if not state then
         state = { start = now, lastAttack = 0, tries = 0 }
         B.addState[add] = state
-        dbg("mob spawned during the boss fight:", add.Name, "-> attacking it first")
     end
 
     if dist and dist > TELEPORT_MIN_DIST then
@@ -1479,19 +1436,15 @@ local function bossStep()
                 if now - B.bossSeenAt < INTRO_FALLBACK then
                     if now - (B.introLog or 0) >= 5 then
                         B.introLog = now
-                        dbg("boss found, waiting for EnemySpawnIntroAnimation...")
                     end
                     return
                 end
-                dbg("no EnemySpawnIntroAnimation seen after " .. INTRO_FALLBACK .. "s, going to the boss anyway")
             else
-                dbg("EnemySpawnIntroAnimation seen -> teleporting to the boss")
             end
             intro.at = 0
 
             B.model = boss
             B.lastId = bossIdOf(boss) or B.lastId
-            dbg("boss found:", boss:GetFullName(), "| id:", B.lastId)
 
             -- teleport to the boss, then attack like Auto Farm (attack, wait, claim drops)
             root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0)
@@ -1539,7 +1492,6 @@ local function bossStep()
         local boss = B.model
 
         if B.victory then
-            dbg("victory banner seen -> waiting for the chest")
             B.stage = "chest"
             B.chestStart = now
             return
@@ -1561,7 +1513,6 @@ local function bossStep()
                 return
             elseif B.fightingAdds then
                 B.fightingAdds = false
-                dbg("spawned mobs defeated -> back to the boss")
                 pcall(function() root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0) end)
                 task.wait(TELEPORT_SLEEP)
                 B.engaged = false -- re-send the attack order on the boss
@@ -1577,19 +1528,16 @@ local function bossStep()
                 if boss and isAlive(boss) and attackEnemy(boss) then
                     B.engaged = true
                     B.engagedAt = now
-                    dbg("boss engaged (attack order sent)")
                 end
             end
         elseif boss and isAlive(boss) and now - B.engagedAt >= BOSS_REENGAGE then
             B.engagedAt = now
-            dbg("re-sending the attack order")
             attackEnemy(boss)
         end
 
         -- boss is gone but no banner yet: give the banner a few seconds, then look for the chest
         if not (boss and isAlive(boss)) then
             if not B.deadAt then
-                dbg("boss is gone, waiting for the victory banner")
                 B.deadAt = now
             end
             if now - B.deadAt > 8 then
@@ -1608,7 +1556,6 @@ local function bossStep()
         if not chest then
             -- the chest model may never exist: the run id from the match events is enough
             if now - B.chestStart >= CHEST_GRACE and #chestCandidates(nil) > 0 then
-                dbg("no chest model after " .. CHEST_GRACE .. "s, opening by id")
                 B.chest = nil
                 B.stage = "opening"
                 B.openAt = 0
@@ -1627,7 +1574,6 @@ local function bossStep()
         if root then
             pcall(function() root.CFrame = chest:GetPivot() + Vector3.new(0, 3, 0) end)
         end
-        dbg("chest found:", chest:GetFullName())
         B.chest = chest
         B.stage = "opening"
         B.openAt = 0
@@ -1639,7 +1585,6 @@ local function bossStep()
     ------------------------------------------------ opening (OpenChest -> reward popup -> click -> MatchResults_Open)
     if B.stage == "opening" then
         if B.opened then
-            dbg("chest opened (MatchResults_Open) -> boss completed")
             B.stage = "completed"
             return
         end
@@ -1649,11 +1594,9 @@ local function bossStep()
             if now - B.lastClick >= CLICK_INTERVAL then
                 B.lastClick = now
                 B.clicks += 1
-                dbg("reward popup -> click " .. B.clicks .. "/" .. CLICK_MAX)
                 clickAnywhere()
             end
             if B.clicks >= CLICK_MAX then
-                dbg("MatchResults_Open not received after clicking, continuing")
                 B.stage = "completed"
             end
             return
@@ -1710,7 +1653,6 @@ task.spawn(function()
 
             if State.Boss.stage ~= lastStage then
                 lastStage = State.Boss.stage
-                dbg("Boss stage -> " .. lastStage)
             end
         end
     end
@@ -1789,7 +1731,6 @@ EnemyDropdown = AutoTab:Dropdown({
 local function applyMap(id)
     if not id or id == CurrentMap then return end
     CurrentMap = id
-    dbg("map changed ->", id)
 
     local options = currentEnemyOptions()
     local valid = {}
@@ -2241,44 +2182,6 @@ Misc:Toggle({
 ----------------------------------------------------------------
 -- Config
 ----------------------------------------------------------------
-Misc:Section({ Title = "Debug", Box = false, Opened = true })
-
-Misc:Toggle({
-    Title = "Debug Mode",
-    Flag = "DebugToggle",
-    Desc = "Prints everything the hub does to the executor console (F9).",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = false,
-    Callback = function(state)
-        State.Debug = state
-        if state then
-            startSniffer()
-            dbg("Debug mode ON | place", game.PlaceId, "| boss place:", tostring(BOSS_PLACES[game.PlaceId] == true), "| JobId", game.JobId)
-        else
-            print("[Seoul Hub][debug] Debug mode OFF")
-        end
-    end
-})
-
--- heartbeat: one line with the whole state every 5 seconds while Debug Mode is on
-task.spawn(function()
-    while State.Running do
-        task.wait(5)
-        if State.Debug then
-            local B = State.Boss
-            local fight = State.Fight
-            dbg("state | map=" .. tostring(CurrentMap)
-                .. " | autoFarm=" .. tostring(State.AutoFarm) .. " (enemies: " .. table.concat(SelectedEnemyNames, ",") .. ")"
-                .. " | autoBoss=" .. tostring(State.AutoBoss) .. " bossMap=" .. tostring(State.BossMap)
-                .. " stage=" .. tostring(B.stage) .. " victory=" .. tostring(B.victory)
-                .. " reward=" .. tostring(B.rewardShown) .. " clicks=" .. tostring(B.clicks)
-                .. " | fight=" .. (fight and (fight.name .. " killed=" .. tostring(fight.killed)) or "none")
-                .. " | mods=" .. tostring(Mods.Ready))
-        end
-    end
-end)
-
 Misc:Section({ Title = "Config", Box = false, Opened = true })
 
 local BasePath = "WindUI/Seoul Hub/config/"
