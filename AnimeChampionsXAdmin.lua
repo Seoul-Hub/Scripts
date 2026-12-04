@@ -34,6 +34,7 @@ local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/rel
 -- Services
 ----------------------------------------------------------------
 local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local TeleportService = game:GetService("TeleportService")
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -190,6 +191,18 @@ local function getNetworkRemote(name)
     return net and net:FindFirstChild(name)
 end
 
+-- Waits (retries) until a remote exists in ReplicatedStorage.Network
+local function waitNetworkRemote(name, timeout)
+    local deadline = tick() + (timeout or 10)
+    while State.Running do
+        local remote = getNetworkRemote(name)
+        if remote then return remote end
+        if tick() >= deadline then break end
+        task.wait(0.5)
+    end
+    return nil
+end
+
 -- Re-runs this script after the next teleport (queued only once per run)
 local function queueReload()
     if State.Queued then return end
@@ -315,7 +328,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v1.7",
+    Title = "v1.8",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -649,12 +662,28 @@ local function packOfModel(model)
     return ok and result or nil
 end
 
--- Sends the same remote the game's own click sends
+-- Sends the same remote the game's own click sends (retries while the remote / entity is not ready yet)
 local function engagePack(pack)
-    local remote = getNetworkRemote("EngagePack")
-    if not (remote and pack) then return false end
-    local ok, id = pcall(function() return Mods.Replicator:get_server_entity(pack) end)
-    if not ok or not id then return false end
+    if not pack then return false end
+
+    local remote = waitNetworkRemote("EngagePack", 3)
+    if not remote then
+        dbg("EngagePack remote not found")
+        return false
+    end
+
+    -- the server entity can take a moment to replicate: retry a few times
+    local id
+    for _ = 1, 4 do
+        local ok, result = pcall(function() return Mods.Replicator:get_server_entity(pack) end)
+        if ok and result then
+            id = result
+            break
+        end
+        task.wait(0.3)
+    end
+    if not id then return false end
+
     dbg("EngagePack ->", tostring(id))
     remote:FireServer(id)
     return true
@@ -864,11 +893,29 @@ local CHEST_WAIT = 40         -- seconds to wait for the chest after the victory
 local CHEST_GRACE = 6         -- no chest model after this long but we have an id -> open it by id anyway
 local OPEN_RETRY = 3          -- seconds between OpenChest attempts
 local OPEN_MAX_TRIES = 4      -- OpenChest attempts before giving up
+local CLICK_INTERVAL = 0.4    -- seconds between clicks on the reward popup
+local CLICK_MAX = 10          -- clicks before giving up on MatchResults_Open
 
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 
 local function isUuid(s)
     return type(s) == "string" and s:match(UUID_PATTERN) ~= nil
+end
+
+-- Clicks the middle of the screen (also dismisses the reward popup)
+local function clickAnywhere()
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        local size = cam and cam.ViewportSize or Vector2.new(800, 600)
+        local x, y = size.X / 2, size.Y / 2
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end)
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(Vector2.new(0, 0))
+    end)
 end
 
 -- Every UUID the server sends us through a RemoteEvent while a boss run is active
@@ -1069,20 +1116,27 @@ local function findBoss()
 end
 
 -- ChallengeBoss:InvokeServer("alien")  (yields, so it runs in its own thread)
+-- If the remote is missing it keeps retrying; bossStep calls this again after the cooldown.
 local function enterBossGate(id)
-    local remote = getNetworkRemote("ChallengeBoss")
-    if not remote then
-        warn("[Seoul Hub] ChallengeBoss remote not found")
-        return
-    end
-
     queueReload()
-    dbg("ChallengeBoss:InvokeServer(" .. tostring(id) .. ")")
     task.spawn(function()
+        local B = State.Boss
+        local remote = waitNetworkRemote("ChallengeBoss", 10)
+        if not remote then
+            warn("[Seoul Hub] ChallengeBoss remote not found, retrying...")
+            B.enterAt = 0 -- no cooldown: bossStep tries again on its next tick
+            return
+        end
+
+        dbg("ChallengeBoss:InvokeServer(" .. tostring(id) .. ")")
         local packed = table.pack(pcall(function() return remote:InvokeServer(id) end))
         local parts = {}
         for i = 2, packed.n do parts[#parts + 1] = serialize(packed[i]) end
         dbg("ChallengeBoss(" .. tostring(id) .. ") -> ok=" .. tostring(packed[1]) .. ", result=" .. table.concat(parts, ", "))
+
+        if not packed[1] then
+            B.enterAt = tick() - GATE_COOLDOWN + 3 -- call errored: retry in ~3s
+        end
     end)
 end
 
@@ -1111,10 +1165,28 @@ local function resetBossStage()
     B.engaged = false
     B.notified = false
     B.deadAt = nil
+    B.rewardShown = false
+    B.clicks = 0
+    B.lastClick = 0
     B.idleSince = tick()
     State.Fight = nil
 end
 resetBossStage()
+
+-- ResourcesGet_Show: reward popup after OpenChest ({items}, {popupId = "chest:<uuid>"})
+-- Registered BEFORE MatchResults_Open: once it fires we tap / click until MatchResults_Open arrives.
+connectNetworkEvent("ResourcesGet_Show", function(items, info)
+    if not State.AutoBoss then return end
+    local B = State.Boss
+    local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
+    dbg("ResourcesGet_Show | popupId=" .. popupId .. " | stage=" .. B.stage)
+
+    if (B.stage == "opening" or B.stage == "chest") and popupId:find("^chest:") then
+        B.rewardShown = true
+        B.clicks = 0
+        B.lastClick = 0
+    end
+end)
 
 -- MatchResults_OutcomeBanner: ("victory", false) -> boss defeated, go for the chest
 connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
@@ -1139,7 +1211,7 @@ connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
     end
 end)
 
--- MatchResults_Open: fires after the chest was opened -> Boss = Completed
+-- MatchResults_Open: fires after the reward popup was dismissed -> Boss = Completed
 connectNetworkEvent("MatchResults_Open", function()
     if not State.AutoBoss then return end
     local B = State.Boss
@@ -1194,6 +1266,7 @@ local function bossStep()
             B.engaged = false
             B.lastTry = 0
             B.victory = false
+            B.rewardShown = false
             B.opened = false
             B.failed = false
             B.deadAt = nil
@@ -1290,13 +1363,29 @@ local function bossStep()
         return
     end
 
-    ------------------------------------------------ opening (OpenChest -> wait for MatchResults_Open)
+    ------------------------------------------------ opening (OpenChest -> reward popup -> click -> MatchResults_Open)
     if B.stage == "opening" then
         if B.opened then
             dbg("chest opened (MatchResults_Open) -> boss completed")
             B.stage = "completed"
             return
         end
+
+        -- reward popup is showing: stop re-sending OpenChest, tap / click until MatchResults_Open
+        if B.rewardShown then
+            if now - B.lastClick >= CLICK_INTERVAL then
+                B.lastClick = now
+                B.clicks += 1
+                dbg("reward popup -> click " .. B.clicks .. "/" .. CLICK_MAX)
+                clickAnywhere()
+            end
+            if B.clicks >= CLICK_MAX then
+                dbg("MatchResults_Open not received after clicking, continuing")
+                B.stage = "completed"
+            end
+            return
+        end
+
         if now - B.openAt < OPEN_RETRY then return end
 
         if B.openTries >= OPEN_MAX_TRIES then
@@ -1527,7 +1616,7 @@ BossDropdown = AutoTab:Dropdown({
 AutoTab:Toggle({
     Title = "Auto Boss",
     Flag = "AutoBossToggle",
-    Desc = "Overworld: enters the gate. Boss place: fights, claims drops, opens the chest, then returns to the overworld.",
+    Desc = "Overworld: enters the gate. Boss place: fights, claims drops, opens the chest, clicks the reward popup, then returns to the overworld.",
     Icon = "circle-check-big",
     Type = "Checkbox",
     Value = false,
@@ -1910,6 +1999,7 @@ task.spawn(function()
                 .. " | autoFarm=" .. tostring(State.AutoFarm) .. " (enemies: " .. table.concat(SelectedEnemyNames, ",") .. ")"
                 .. " | autoBoss=" .. tostring(State.AutoBoss) .. " bossMap=" .. tostring(State.BossMap)
                 .. " stage=" .. tostring(B.stage) .. " victory=" .. tostring(B.victory)
+                .. " reward=" .. tostring(B.rewardShown) .. " clicks=" .. tostring(B.clicks)
                 .. " | fight=" .. (fight and (fight.name .. " killed=" .. tostring(fight.killed)) or "none")
                 .. " | mods=" .. tostring(Mods.Ready))
         end
