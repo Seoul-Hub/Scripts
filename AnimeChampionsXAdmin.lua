@@ -1,0 +1,2063 @@
+local GameName = "Anime Champions X [NEW]"
+local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
+
+-- Raw URL of THIS script. Needed so the hub reloads itself after a teleport
+-- (entering a boss gate, auto rejoin). Leave the placeholder to disable that.
+local SCRIPT_URL = "YOUR_SCRIPT_RAW_URL"
+
+-- Add all your Lobby and Dungeon Place IDs to this list
+local ALLOWED_PLACES = {
+    [78266264678775] = true, --Anime Champions X [NEW]
+    [79755351995296] = true, --Boss 1
+}
+
+-- The overworld / lobby: ChallengeBoss ONLY works here ("You can only start this in the Overworld")
+local LOBBY_PLACE = 78266264678775
+
+-- Places where the boss fight happens (everywhere else = lobby -> enter the gate)
+local BOSS_PLACES = {
+    [79755351995296] = true, --Boss 1
+}
+
+if not ALLOWED_PLACES[game.PlaceId] then
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "Seoul Hub - Error",
+        Text = "Unauthorized Place ID: " .. tostring(game.PlaceId),
+        Duration = 7,
+    })
+    return
+end
+
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+----------------------------------------------------------------
+-- Services
+----------------------------------------------------------------
+local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local GuiService = game:GetService("GuiService")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local Terrain = workspace:FindFirstChildOfClass("Terrain")
+
+----------------------------------------------------------------
+-- State
+----------------------------------------------------------------
+local State = {
+    Running = true,
+    Connections = {},
+
+    -- Player
+    WalkSpeed = 30,
+    SpeedEnabled = false,
+    InfiniteJump = false,
+
+    -- Auto Farm
+    AutoFarm = false,
+    TargetNames = {},   -- [internalName] = true  (alien1, alien2, ...)
+    TypeOrder = {},     -- selected internal names, in dropdown order (rotation list)
+    TypeCursor = 1,     -- which type to try next
+    LastTypeIdx = 1,    -- index (in TypeOrder) of the type currently being fought
+    Fight = nil,        -- active fight data, nil = mobs defeated / ready for next target
+    Skipped = setmetatable({}, { __mode = "k" }), -- [model] = tick() when it had no prompt
+
+    -- Auto Boss
+    AutoBoss = false,
+    BossMap = "",       -- internal map id: alien / pirate / ninja / city
+    Boss = {
+        stage = "idle", -- idle -> fighting -> chest -> opening -> completed
+        enterAt = 0,
+        idleSince = 0,
+        lastId = nil,   -- boss id of the last fight (from workspace.<id>_boss)
+        lastModel = nil,
+    },
+
+    -- Auto Rejoin
+    AutoRejoin = false,
+    Rejoining = false,
+    Queued = false,
+    WarnedUrl = false,
+
+    -- Graphics
+    AntiLag = false,
+
+    -- Debug
+    Debug = false,
+
+    -- Menu / Config
+    ToggleKey = "K",
+    ConfigName = "",
+    SelectedConfig = "",
+}
+
+----------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------
+local function getHumanoid()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+-- Stores the game's original WalkSpeed per humanoid (weak keys = auto cleanup on respawn)
+local OriginalSpeeds = setmetatable({}, { __mode = "k" })
+
+local function saveOriginal(hum)
+    if hum and OriginalSpeeds[hum] == nil then
+        OriginalSpeeds[hum] = hum.WalkSpeed
+    end
+end
+
+local function restoreOriginal()
+    local hum = getHumanoid()
+    if hum and OriginalSpeeds[hum] ~= nil then
+        hum.WalkSpeed = OriginalSpeeds[hum]
+        OriginalSpeeds[hum] = nil
+    end
+end
+
+-- Dropdown (Multi) values can arrive as strings or as tables depending on the WindUI version
+local function normalizeList(option)
+    local out = {}
+    if type(option) == "string" then
+        if option ~= "" then table.insert(out, option) end
+    elseif type(option) == "table" then
+        for _, v in ipairs(option) do
+            if type(v) == "string" then
+                table.insert(out, v)
+            elseif type(v) == "table" then
+                local s = v.Title or v.Name or v.Value
+                if type(s) == "string" then table.insert(out, s) end
+            end
+        end
+    end
+    return out
+end
+
+-- readable one-line dump of a value (depth limited)
+local function serialize(v, depth)
+    depth = depth or 0
+    local t = type(v)
+    if t == "table" then
+        if depth >= 4 then return "{...}" end
+        local parts, n = {}, 0
+        for k, val in pairs(v) do
+            n += 1
+            if n > 25 then
+                table.insert(parts, "...")
+                break
+            end
+            table.insert(parts, "[" .. tostring(k) .. "]=" .. serialize(val, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    elseif t == "string" then
+        return ("%q"):format(#v > 80 and (v:sub(1, 80) .. "...") or v)
+    end
+    return tostring(v)
+end
+
+-- Debug console output (Misc > Debug Mode). Every debug line goes through dbg().
+local function dbg(...)
+    if not State.Debug then return end
+    local args = table.pack(...)
+    local parts = {}
+    for i = 1, args.n do parts[i] = tostring(args[i]) end
+    print("[Seoul Hub][debug] " .. table.concat(parts, " "))
+end
+
+-- Connects to ReplicatedStorage.Network.<name>.OnClientEvent (waits for it to exist)
+local function connectNetworkEvent(name, handler)
+    task.spawn(function()
+        local ok, remote = pcall(function()
+            local net = ReplicatedStorage:WaitForChild("Network", 15)
+            return net and net:WaitForChild(name, 15)
+        end)
+        if ok and remote then
+            table.insert(State.Connections, remote.OnClientEvent:Connect(handler))
+            dbg("listening to Network." .. name)
+        else
+            warn("[Seoul Hub] Network event not found: " .. name)
+        end
+    end)
+end
+
+local function getNetworkRemote(name)
+    local net = ReplicatedStorage:FindFirstChild("Network")
+    return net and net:FindFirstChild(name)
+end
+
+-- Re-runs this script after the next teleport (queued only once per run)
+local function queueReload()
+    if State.Queued then return end
+
+    local queue = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if not queue then return end
+
+    if SCRIPT_URL == "YOUR_SCRIPT_RAW_URL" then
+        if not State.WarnedUrl then
+            State.WarnedUrl = true
+            warn("[Seoul Hub] SCRIPT_URL is not set, the hub will not reload itself after teleporting.")
+        end
+        return
+    end
+
+    State.Queued = true
+    queue(("loadstring(game:HttpGet(%q))()"):format(SCRIPT_URL))
+    dbg("queued the script reload for the next teleport")
+end
+
+-- Position of a Part / Model / Attachment / Folder (nil if it has none)
+local function getInstancePos(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    if inst:IsA("Model") then
+        local ok, pivot = pcall(function() return inst:GetPivot() end)
+        return ok and pivot.Position or nil
+    end
+    if inst:IsA("Attachment") then return inst.WorldPosition end
+    local part = inst:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+----------------------------------------------------------------
+-- Theme / Window
+----------------------------------------------------------------
+WindUI:SetNotificationLower(true)
+
+WindUI:AddTheme({
+    Name = "Midnight Blue",
+    Accent = WindUI:Gradient({
+        ["0"] = { Color = Color3.fromHex("#1E325C"), Transparency = 0 },
+        ["100"] = { Color = Color3.fromHex("#0C152B"), Transparency = 0 },
+    }, { Rotation = 45 }),
+    Background = Color3.fromHex("#060A14"),
+    BackgroundTransparency = 0,
+    WindowBackground = Color3.fromHex("#080D1A"),
+    WindowShadow = Color3.fromHex("#000000"),
+    Outline = Color3.fromHex("#1F2D4A"),
+    Text = Color3.fromHex("#FFFFFF"),
+    Hover = Color3.fromHex("#E0E7F5"),
+    Placeholder = Color3.fromHex("#6B7C9D"),
+    Button = Color3.fromHex("#15203B"),
+    Icon = Color3.fromHex("#92A4C4"),
+    DialogBackground = Color3.fromHex("#0A1121"),
+    DialogBackgroundTransparency = 0,
+    DialogTitle = Color3.fromHex("#FFFFFF"),
+    DialogContent = Color3.fromHex("#D0D8EA"),
+    DialogIcon = Color3.fromHex("#92A4C4"),
+    PopupBackground = Color3.fromHex("#0A1121"),
+    PopupBackgroundTransparency = 0,
+    PopupTitle = Color3.fromHex("#FFFFFF"),
+    PopupContent = Color3.fromHex("#D0D8EA"),
+    PopupIcon = Color3.fromHex("#92A4C4"),
+    WindowTopbarButtonIcon = Color3.fromHex("#92A4C4"),
+    WindowTopbarTitle = Color3.fromHex("#FFFFFF"),
+    WindowTopbarAuthor = Color3.fromHex("#A4B4D4"),
+    WindowTopbarIcon = Color3.fromHex("#FFFFFF"),
+    TabBackground = Color3.fromHex("#101930"),
+    TabTitle = Color3.fromHex("#FFFFFF"),
+    TabIcon = Color3.fromHex("#92A4C4"),
+    ElementBackground = Color3.fromHex("#0C152B"),
+    ElementTitle = Color3.fromHex("#FFFFFF"),
+    ElementDesc = Color3.fromHex("#8597B8"),
+    ElementIcon = Color3.fromHex("#92A4C4"),
+    Toggle = Color3.fromHex("#15203B"),
+    ToggleBar = Color3.fromHex("#4A6BBA"),
+    Checkbox = Color3.fromHex("#15203B"),
+    CheckboxIcon = Color3.fromHex("#FFFFFF"),
+    Slider = Color3.fromHex("#15203B"),
+    SliderThumb = Color3.fromHex("#4A6BBA"),
+})
+
+WindUI:SetTheme("Midnight Blue")
+
+local Window = WindUI:CreateWindow({
+    Title = GameName,
+    Icon = "moon",
+    Author = "Seoul Hub",
+    Folder = "Seoul Hub",
+    Size = UDim2.fromOffset(580, 460),
+    MinSize = Vector2.new(560, 350),
+    MaxSize = Vector2.new(850, 560),
+    ToggleKey = Enum.KeyCode.K,
+    Transparent = true,
+    Theme = "Midnight Blue",
+    Resizable = true,
+    SideBarWidth = 150,
+    HideSearchBar = true,
+    ScrollBarEnabled = false,
+    User = { Enabled = true, Anonymous = false },
+})
+
+Window:EditOpenButton({
+    Title = "Seoul Hub",
+    Icon = "moon",
+    CornerRadius = UDim.new(0, 16),
+    StrokeThickness = 2,
+    Color = ColorSequence.new(Color3.fromHex("#3498DB"), Color3.fromHex("#0A1931")),
+    OnlyMobile = false,
+    Enabled = true,
+    Draggable = true,
+})
+
+Window:CreateTopbarButton("DiscordButton", "link", function()
+    setclipboard(DISCORD_LINK)
+    WindUI:Notify({
+        Title = "Discord Copied!",
+        Content = "The Discord invite link has been copied to your clipboard.",
+        Duration = 3,
+        Icon = "message-square",
+    })
+end, 990)
+
+Window:Tag({
+    Title = "v1.7",
+    Icon = "github",
+    Color = Color3.fromHex("#191970"),
+    Radius = 10,
+})
+
+Window:OnClose(function()
+    WindUI:Notify({ Title = "Seoul Hub", Content = "Menu hidden! Press your toggle key ( " .. tostring(State.ToggleKey) .. " ) to open it again.", Duration = 3 })
+end)
+
+local RestoreAllGraphics = function() end
+
+Window:OnDestroy(function()
+    -- stop all loops, restore values, disconnect everything
+    State.Running = false
+    State.SpeedEnabled = false
+    State.AutoRejoin = false
+    State.AutoFarm = false
+    State.AutoBoss = false
+    State.Fight = nil
+    restoreOriginal()
+    RestoreAllGraphics()
+    for _, c in ipairs(State.Connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(State.Connections)
+
+    WindUI:Notify({ Title = "Seoul Hub", Content = "Join my discord server to get more scripts", Duration = 3 })
+end)
+
+----------------------------------------------------------------
+-- Home tab
+----------------------------------------------------------------
+local Home = Window:Tab({ Title = "Home", Icon = "house", Locked = false })
+Home:Select()
+
+local function confirmDiscord()
+    Window:Dialog({
+        Icon = "message-square",
+        Title = "Join our Discord?",
+        Content = "This will copy the Discord invite link to your clipboard so you can paste it in your browser.",
+        Buttons = {
+            {
+                Title = "Cancel",
+                Variant = "Secondary",
+                Callback = function() end,
+            },
+            {
+                Title = "Copy Link",
+                Variant = "Primary",
+                Callback = function()
+                    if setclipboard then
+                        setclipboard(DISCORD_LINK)
+                        WindUI:Notify({
+                            Title = "Discord Copied!",
+                            Content = "Invite link copied to your clipboard.",
+                            Duration = 3,
+                            Icon = "check",
+                        })
+                    else
+                        WindUI:Notify({
+                            Title = "Not supported",
+                            Content = "Your executor can't copy to the clipboard. Link: " .. DISCORD_LINK,
+                            Duration = 6,
+                            Icon = "ban",
+                        })
+                    end
+                end,
+            },
+        },
+    })
+end
+
+Home:Section({ Title = "Welcome", Box = false, Opened = true })
+
+Home:Paragraph({
+    Title = "Seoul Hub",
+    Desc = "Welcome to Seoul Hub for " .. GameName .. ".\nA clean, lightweight script with auto farm, auto boss, player tools, FPS boost and a config system.",
+})
+
+Home:Paragraph({
+    Title = "Features",
+    Desc = "• Auto Farm (enemy list follows the map you are in)\n• Auto Boss (returns to the overworld after each boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Debug Mode (prints everything to the console)\n• Save, load and auto-load configs",
+})
+
+Home:Paragraph({
+    Title = "Tips",
+    Desc = "Press K to hide or show the menu (you can change this in Misc). Closing the hub restores your graphics and walk speed to normal.",
+})
+
+Home:Section({ Title = "Community", Box = false, Opened = true })
+
+Home:Button({
+    Title = "Join our Discord",
+    Desc = "Get updates, support and new scripts.",
+    Icon = "message-square",
+    Locked = false,
+    Callback = confirmDiscord,
+})
+
+----------------------------------------------------------------
+-- Maps + enemy data
+----------------------------------------------------------------
+-- workspace.Maps.<id>.Waypoints.spawn decides which map you are standing in
+local MapDisplay = {
+    alien  = "Blue Planet",
+    pirate = "Pirate Town",
+    ninja  = "Land of Ninjas",
+    city   = "Curse City",
+}
+local MapOrder = { "alien", "pirate", "ninja", "city" }
+
+-- { dropdown display name, workspace model name }  -> add new enemies here per map
+local MapEnemies = {
+    alien = {
+        { "Alien Recruit", "alien_recruit" },
+        { "Alien Gunner",  "alien1" },
+        { "Alien Warrior", "alien2" },
+        { "Alien Brute",   "alien3" },
+    },
+    pirate = {},
+    ninja  = {},
+    city   = {},
+}
+
+-- Boss map dropdown: display name <-> internal id
+local BossMapOptions = {}
+local BossIdByDisplay = {}
+for _, id in ipairs(MapOrder) do
+    table.insert(BossMapOptions, MapDisplay[id])
+    BossIdByDisplay[MapDisplay[id]] = id
+end
+
+-- flat list { display, internal, mapId } (rotation order = map order, then list order)
+local AllEnemyList = {}
+local KnownEnemyNames = {}
+for _, mapId in ipairs(MapOrder) do
+    for _, e in ipairs(MapEnemies[mapId]) do
+        table.insert(AllEnemyList, { e[1], e[2], mapId })
+        KnownEnemyNames[e[2]] = true
+    end
+end
+
+-- Which map is the player standing in? = the map whose Waypoints.spawn is closest
+local function detectMap()
+    local ok, result = pcall(function()
+        local maps = workspace:FindFirstChild("Maps")
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (maps and root) then return nil end
+
+        local best, bestDist
+        for _, mapId in ipairs(MapOrder) do
+            local map = maps:FindFirstChild(mapId)
+            local waypoints = map and map:FindFirstChild("Waypoints")
+            local spawn = waypoints and waypoints:FindFirstChild("spawn")
+            local pos = getInstancePos(spawn)
+            if pos then
+                local dist = (pos - root.Position).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist = mapId, dist
+                end
+            end
+        end
+        return best
+    end)
+    return ok and result or nil
+end
+
+----------------------------------------------------------------
+-- Auto Farm: logic
+----------------------------------------------------------------
+local ENGAGE_TIMEOUT = 45     -- safety: give up on a fight after this many seconds
+local TELEPORT_MIN_DIST = 5   -- don't re-teleport when already this close
+local DROP_WAIT = 3           -- after a kill, wait this long for AwardDrops before moving on
+local DROP_SETTLE = 0.8       -- after the last AwardDrops, wait this long for more drops
+local KILL_GRACE = 8          -- after a kill, don't wait longer than this for the target to die
+local SKIP_TIME = 10          -- seconds to ignore an enemy that could not be attacked
+local TELEPORT_SLEEP = 0.5    -- sleep after teleporting, before the attack order
+local NEAR_RADIUS = 5         -- studs: an unselected enemy this close to the target makes us skip it
+
+-- Where the enemies live: "Enemies" folder -> workspace:GetChildren()[70] (if it is a Folder) -> workspace itself
+local function getEnemiesRoot()
+    local byName = workspace:FindFirstChild("Enemies")
+    if byName then return byName end
+
+    local byIndex = workspace:GetChildren()[70]
+    if byIndex and byIndex:IsA("Folder") then return byIndex end
+
+    return workspace
+end
+
+local function isAlive(model)
+    if not model or not model.Parent then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then return false end
+    return true
+end
+
+local function isSkipped(model)
+    local t = State.Skipped[model]
+    if not t then return false end
+    if tick() - t > SKIP_TIME then
+        State.Skipped[model] = nil
+        return false
+    end
+    return true
+end
+
+-- Collect selected enemies (checks the root and one level of sub folders), sorted by distance
+local function collectEnemies(fromPos)
+    local root = getEnemiesRoot()
+    local found = {}
+
+    local function consider(inst)
+        if State.TargetNames[inst.Name] and inst:IsA("Model") and isAlive(inst) and not isSkipped(inst) then
+            local ok, pivot = pcall(function() return inst:GetPivot() end)
+            if ok then
+                table.insert(found, {
+                    model = inst,
+                    name = inst.Name,
+                    pos = pivot.Position,
+                    dist = (pivot.Position - fromPos).Magnitude,
+                })
+            end
+        end
+    end
+
+    for _, child in ipairs(root:GetChildren()) do
+        consider(child)
+        if child:IsA("Folder") then
+            for _, sub in ipairs(child:GetChildren()) do
+                consider(sub)
+            end
+        end
+    end
+
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    return found
+end
+
+-- Collect living enemies that are NOT selected (e.g. an Alien Brute standing next to the targets).
+-- If the enemies live in a real folder, every non-player Model there counts.
+-- If the script had to fall back to the whole workspace, only known enemy names count.
+local function collectForeign()
+    local root = getEnemiesRoot()
+    local strict = (root == workspace)
+    local found = {}
+
+    local function consider(inst)
+        if not inst:IsA("Model") then return end
+        if State.TargetNames[inst.Name] then return end
+        if Players:GetPlayerFromCharacter(inst) then return end
+        if strict and not KnownEnemyNames[inst.Name] then return end
+        if not isAlive(inst) then return end
+
+        local ok, pivot = pcall(function() return inst:GetPivot() end)
+        if ok then
+            table.insert(found, { model = inst, name = inst.Name, pos = pivot.Position })
+        end
+    end
+
+    for _, child in ipairs(root:GetChildren()) do
+        consider(child)
+        if child:IsA("Folder") then
+            for _, sub in ipairs(child:GetChildren()) do
+                consider(sub)
+            end
+        end
+    end
+    return found
+end
+
+-- true when an unselected enemy stands within NEAR_RADIUS studs (flat distance) of the target
+local function hasForeignNearby(targetPos, foreign)
+    for _, f in ipairs(foreign) do
+        local dx, dz = f.pos.X - targetPos.X, f.pos.Z - targetPos.Z
+        if math.sqrt(dx * dx + dz * dz) <= NEAR_RADIUS then
+            return true, f.name
+        end
+    end
+    return false
+end
+
+-- Picks the next target: rotates through the selected enemy types, closest enemy of that type first.
+-- Enemies with an unselected enemy next to them are skipped, and so are types without a usable enemy.
+local function pickTarget(enemies, foreign)
+    local order = State.TypeOrder
+    local count = #order
+    if count == 0 then return nil end
+
+    for i = 0, count - 1 do
+        local idx = ((State.TypeCursor - 1 + i) % count) + 1
+        local name = order[idx]
+        for _, e in ipairs(enemies) do -- already sorted by distance
+            if e.name == name and not hasForeignNearby(e.pos, foreign) then
+                State.LastTypeIdx = idx
+                return e
+            end
+        end
+    end
+    return nil
+end
+
+-- Game modules: the game's own click = EngagePack:FireServer(serverEntityOfPack)
+local Mods = {}
+do
+    local ok = pcall(function()
+        Mods.World      = require(ReplicatedStorage.Shared.ecs.world)
+        Mods.Components = require(ReplicatedStorage.Shared.Components)
+        Mods.Packs      = require(ReplicatedStorage.Shared.combat.Packs)
+        Mods.Replicator = require(ReplicatedStorage.Client.replicator)
+        local C = Mods.Components
+        Mods.Query = Mods.World:query(C.CharacterModel):with(C.Targetable, C.Team):without(C.Sealed):cached()
+    end)
+    Mods.Ready = ok and Mods.Query ~= nil
+    if not Mods.Ready then
+        warn("[Seoul Hub] Could not load game modules, Auto Farm cannot attack")
+    end
+end
+
+-- workspace model -> pack (the game's own grouping of mobs standing together)
+local function packOfModel(model)
+    if not Mods.Ready then return nil end
+    local ok, result = pcall(function()
+        for entity, m in Mods.Query do
+            if m == model then
+                return Mods.Packs.packOf(entity)
+            end
+        end
+    end)
+    return ok and result or nil
+end
+
+-- Sends the same remote the game's own click sends
+local function engagePack(pack)
+    local remote = getNetworkRemote("EngagePack")
+    if not (remote and pack) then return false end
+    local ok, id = pcall(function() return Mods.Replicator:get_server_entity(pack) end)
+    if not ok or not id then return false end
+    dbg("EngagePack ->", tostring(id))
+    remote:FireServer(id)
+    return true
+end
+
+-- Last resort only: ClickDetector / ProximityPrompt (these enemies normally have none)
+local function firePrompts(model)
+    local fired = false
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ClickDetector") and fireclickdetector then
+            pcall(fireclickdetector, d)
+            fired = true
+        elseif d:IsA("ProximityPrompt") and fireproximityprompt then
+            pcall(fireproximityprompt, d)
+            fired = true
+        end
+    end
+    return fired
+end
+
+-- Attack once: EngagePack on the enemy's pack, prompts only if that is impossible
+local function attackEnemy(model)
+    local pack = packOfModel(model)
+    if pack and engagePack(pack) then
+        return true
+    end
+    return firePrompts(model)
+end
+
+----------------------------------------------------------------
+-- Kill / drop events
+----------------------------------------------------------------
+local Claimed = {} -- [dropId] = true (never claim the same id twice)
+
+local function claimDrops(drops)
+    local remote = getNetworkRemote("ClaimDrop")
+    if not remote or type(drops) ~= "table" then return false end
+
+    local any = false
+    for _, drop in pairs(drops) do
+        if type(drop) == "table" and type(drop.id) == "string" and not Claimed[drop.id] then
+            Claimed[drop.id] = true
+            dbg("ClaimDrop", drop.id)
+            pcall(function() remote:FireServer(drop.id) end)
+            any = true
+        end
+    end
+    return any
+end
+
+-- KillXP_Gained: a kill happened. Start listening for the drops of this fight.
+connectNetworkEvent("KillXP_Gained", function()
+    local fight = State.Fight
+    if not fight then return end
+
+    dbg("KillXP_Gained | fight:", fight.name, fight.isBoss and "(boss)" or "")
+    fight.killed = true
+    fight.killAt = tick()
+    fight.dropsSinceKill = false
+
+    -- drops that arrived slightly before the kill event
+    if fight.pending then
+        local pending = fight.pending
+        fight.pending = nil
+        if claimDrops(pending) then
+            fight.dropsSinceKill = true
+            fight.lastDropAt = tick()
+        end
+    end
+end)
+
+-- AwardDrops: args = (dropsTable, position). Each drop has an id -> ClaimDrop:FireServer(id)
+-- Boss fights (fight.isBoss) claim right away, a boss can drop before / without a KillXP event.
+connectNetworkEvent("AwardDrops", function(drops)
+    local fight = State.Fight
+    if not fight or type(drops) ~= "table" then return end
+
+    dbg("AwardDrops | fight: " .. tostring(fight.name) .. ", killed=" .. tostring(fight.killed) .. ", boss=" .. tostring(fight.isBoss == true))
+    if fight.killed or fight.isBoss then
+        if claimDrops(drops) then
+            fight.dropsSinceKill = true
+            fight.lastDropAt = tick()
+        end
+    else
+        fight.pending = fight.pending or {}
+        for _, drop in pairs(drops) do
+            table.insert(fight.pending, drop)
+        end
+    end
+end)
+
+-- true when the kill was seen, all drops were claimed and the target is gone
+local function fightFinished(fight)
+    if not fight.killed then return false end
+
+    local now = tick()
+    local settled
+    if fight.dropsSinceKill then
+        settled = now - fight.lastDropAt >= DROP_SETTLE
+    else
+        settled = now - fight.killAt >= DROP_WAIT
+    end
+    if not settled then return false end
+
+    return (not isAlive(fight.model)) or (now - fight.killAt >= KILL_GRACE)
+end
+
+local function endFight()
+    dbg("fight ended:", State.Fight and State.Fight.name or "?")
+    -- next enemy type in the rotation
+    local count = #State.TypeOrder
+    if count > 0 then
+        State.TypeCursor = (State.LastTypeIdx % count) + 1
+    else
+        State.TypeCursor = 1
+    end
+    State.Fight = nil -- mobs defeated -> mobs list is rebuilt on the next step
+end
+
+local function farmStep()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    -- fighting: wait for kill -> drops -> claimed
+    local fight = State.Fight
+    if fight then
+        if fightFinished(fight) or tick() - fight.start > ENGAGE_TIMEOUT then
+            endFight()
+        else
+            return
+        end
+    end
+
+    -- refresh active mobs, closest first
+    local enemies = collectEnemies(root.Position)
+    if #enemies == 0 then return end
+
+    -- unselected enemies (e.g. Alien Brute) are used to skip armies that contain them
+    local foreign = collectForeign()
+
+    local target = pickTarget(enemies, foreign)
+    if not target then return end
+    dbg("AutoFarm target:", target.name, string.format("(%.0f studs, %d candidates, %d unselected nearby)", target.dist, #enemies, #foreign))
+
+    -- teleport to the target, then sleep before attacking
+    if target.dist > TELEPORT_MIN_DIST then
+        root.CFrame = target.model:GetPivot() + Vector3.new(0, 3, 0)
+        task.wait(TELEPORT_SLEEP)
+
+        -- things move while we sleep: re-check the target and its surroundings
+        if not isAlive(target.model) then return end
+        local okP, pivot = pcall(function() return target.model:GetPivot() end)
+        if okP and hasForeignNearby(pivot.Position, collectForeign()) then
+            dbg("skipping", target.name, "(unselected enemy nearby)")
+            State.Skipped[target.model] = tick()
+            return
+        end
+    end
+
+    -- create the fight first so the kill / drop events are never missed
+    State.Fight = {
+        model = target.model,
+        name = target.name,
+        start = tick(),
+        killed = false,
+        killAt = 0,
+        lastDropAt = 0,
+        dropsSinceKill = false,
+        pending = nil,
+    }
+
+    -- attack once
+    if not attackEnemy(target.model) then
+        State.Fight = nil
+        State.Skipped[target.model] = tick()
+        warn("[Seoul Hub] Could not attack " .. target.name .. " (no pack / EngagePack failed), skipping it")
+    end
+end
+
+table.insert(State.Connections, LocalPlayer.CharacterAdded:Connect(function()
+    -- keep the fight data while a boss run is in progress
+    if not (State.AutoBoss and State.Boss.stage ~= "idle") then
+        State.Fight = nil
+    end
+end))
+
+task.spawn(function()
+    while State.Running do
+        task.wait(0.25)
+        -- Auto Boss has priority, both share State.Fight so they never run together
+        if State.AutoFarm and not State.AutoBoss and #State.TypeOrder > 0 then
+            local ok, err = pcall(farmStep)
+            if not ok then warn("[Seoul Hub] AutoFarm error: " .. tostring(err)) end
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- Auto Boss: logic
+----------------------------------------------------------------
+local GATE_COOLDOWN = 12      -- seconds between ChallengeBoss calls (teleport takes a moment)
+local IDLE_REENTER = 25       -- boss place, no boss found for this long -> back to the overworld
+local BOSS_TIMEOUT = 300      -- give up on a boss fight after this many seconds
+local BOSS_REENGAGE = 30      -- re-send the attack order every N seconds while the boss is alive
+local CHEST_WAIT = 40         -- seconds to wait for the chest after the victory banner
+local CHEST_GRACE = 6         -- no chest model after this long but we have an id -> open it by id anyway
+local OPEN_RETRY = 3          -- seconds between OpenChest attempts
+local OPEN_MAX_TRIES = 4      -- OpenChest attempts before giving up
+
+local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+
+local function isUuid(s)
+    return type(s) == "string" and s:match(UUID_PATTERN) ~= nil
+end
+
+-- Every UUID the server sends us through a RemoteEvent while a boss run is active
+-- (this is how we can learn where the chest id comes from)
+local SeenIds = {}       -- { id, src (event name), path (where inside the args), at, count }
+local SnifferStarted = false
+local DEBUG_EVENT_SKIP = {} -- add noisy event names here, e.g. DEBUG_EVENT_SKIP.SomeSpamEvent = true
+
+local function scanForIds(value, src, depth, path)
+    if type(value) == "string" then
+        if isUuid(value) then
+            for _, s in ipairs(SeenIds) do
+                if s.id == value and s.src == src and s.path == path then
+                    s.at = tick()
+                    s.count += 1
+                    return
+                end
+            end
+            table.insert(SeenIds, { id = value, src = src, path = path, at = tick(), count = 1 })
+            if #SeenIds > 60 then table.remove(SeenIds, 1) end
+        end
+    elseif type(value) == "table" and depth < 4 then
+        for k, v in pairs(value) do
+            scanForIds(k, src, depth + 1, path .. ".<key>")
+            scanForIds(v, src, depth + 1, path .. "." .. tostring(k))
+        end
+    end
+end
+
+local function startSniffer()
+    if SnifferStarted then return end
+    SnifferStarted = true
+
+    task.spawn(function()
+        local net = ReplicatedStorage:WaitForChild("Network", 15)
+        if not net then return end
+
+        local function hook(remote)
+            if not remote:IsA("RemoteEvent") then return end
+
+            table.insert(State.Connections, remote.OnClientEvent:Connect(function(...)
+                if not State.Running then return end
+                local debugOn = State.Debug
+                if not (debugOn or State.AutoBoss) then return end
+                local args = table.pack(...)
+
+                -- debug mode: log every event the server sends us
+                if debugOn and not DEBUG_EVENT_SKIP[remote.Name] then
+                    local parts = {}
+                    for i = 1, args.n do parts[i] = serialize(args[i]) end
+                    local text = table.concat(parts, ", ")
+                    if #text > 400 then text = text:sub(1, 400) .. "..." end
+                    dbg("<- " .. remote.Name .. "(" .. text .. ")")
+                end
+
+                -- boss runs: remember every UUID (chest id candidates)
+                if State.AutoBoss and remote.Name ~= "AwardDrops" then
+                    for i = 1, args.n do
+                        scanForIds(args[i], remote.Name, 0, "arg" .. i)
+                    end
+                end
+            end))
+        end
+
+        for _, remote in ipairs(net:GetChildren()) do hook(remote) end
+        table.insert(State.Connections, net.ChildAdded:Connect(hook))
+    end)
+end
+
+-- ids of entities that carry a "chest" component (same way the attack id is resolved)
+local function chestIdsFromEcs()
+    local ids = {}
+    if not Mods.Ready then return ids end
+
+    for name, comp in pairs(Mods.Components) do
+        if type(name) == "string" and name:lower():find("chest") then
+            pcall(function()
+                for entity in Mods.World:query(comp) do
+                    local ok, id = pcall(function() return Mods.Replicator:get_server_entity(entity) end)
+                    if ok and id then table.insert(ids, id) end
+                end
+            end)
+        end
+    end
+    return ids
+end
+
+-- All possible OpenChest ids, best guess first: { id = ..., src = "where it came from" }
+local function chestCandidates(chest)
+    local out, seen = {}, {}
+
+    local function add(id, src)
+        local key = tostring(id)
+        if id ~= nil and not seen[key] then
+            seen[key] = true
+            table.insert(out, { id = id, src = src })
+        end
+    end
+
+    -- 1) the chest model (attributes, names, StringValues)
+    local function inspect(inst)
+        for k, v in pairs(inst:GetAttributes()) do
+            if isUuid(v) then add(v, "attribute " .. inst.Name .. "." .. k) end
+        end
+        if isUuid(inst.Name) then add(inst.Name, "instance name") end
+        if inst:IsA("StringValue") and isUuid(inst.Value) then add(inst.Value, "StringValue " .. inst.Name) end
+    end
+    if chest then
+        pcall(function()
+            inspect(chest)
+            for _, d in ipairs(chest:GetDescendants()) do inspect(d) end
+        end)
+    end
+
+    -- 2) ids the server sent us, newest first: events with "chest" in the name first,
+    --    then the MatchResults_* events (MatchResults_Snapshot carries the run id)
+    local fresh = {}
+    for _, s in ipairs(SeenIds) do table.insert(fresh, s) end
+    table.sort(fresh, function(a, b) return a.at > b.at end)
+
+    for _, s in ipairs(fresh) do
+        if s.src:lower():find("chest") and tick() - s.at < 600 then
+            add(s.id, "event " .. s.src .. " " .. s.path)
+        end
+    end
+    for _, s in ipairs(fresh) do
+        if s.src:find("^MatchResults") and tick() - s.at < 600 then
+            add(s.id, "event " .. s.src .. " " .. s.path)
+        end
+    end
+
+    -- 3) ECS entity of a chest component
+    for _, id in ipairs(chestIdsFromEcs()) do
+        add(id, "ecs chest entity")
+    end
+
+    return out
+end
+
+local function openChest(chest, attempt)
+    local remote = getNetworkRemote("OpenChest")
+    if not remote then
+        warn("[Seoul Hub] OpenChest remote not found")
+        return false
+    end
+
+    local cands = chestCandidates(chest)
+    if #cands == 0 then
+        if attempt == 1 then
+            warn("[Seoul Hub] No chest id found. Turn on Debug Mode (Misc tab) and check the console.")
+        end
+        -- last resort: a prompt on the chest
+        return chest and firePrompts(chest) or false
+    end
+
+    local pick = cands[((attempt - 1) % #cands) + 1]
+    dbg("OpenChest attempt " .. attempt .. "/" .. OPEN_MAX_TRIES .. ": id=" .. tostring(pick.id) .. " from " .. pick.src .. " (" .. #cands .. " candidate(s))")
+    pcall(function() remote:FireServer(pick.id) end)
+    return true
+end
+
+-- workspace.Maps.primary.World1Chest (any WorldXChest)
+local function findChest()
+    local maps = workspace:FindFirstChild("Maps")
+    local primary = maps and maps:FindFirstChild("primary")
+    if not primary then return nil end
+
+    local direct = primary:FindFirstChild("World1Chest", true)
+    if direct then return direct end
+
+    for _, child in ipairs(primary:GetChildren()) do
+        if child.Name:match("^World%d+Chest$") then return child end
+    end
+    return nil
+end
+
+local function bossIdOf(model)
+    return model.Name:match("^(.+)_boss$")
+end
+
+-- workspace.<id>_boss : the selected map first, any "_boss" model otherwise
+local function findBoss()
+    local B = State.Boss
+
+    if State.BossMap ~= "" then
+        local preferred = workspace:FindFirstChild(State.BossMap .. "_boss")
+        if preferred and preferred:IsA("Model") and preferred ~= B.lastModel and isAlive(preferred) then
+            return preferred
+        end
+    end
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") and child.Name:match("_boss$") and child ~= B.lastModel and isAlive(child) then
+            return child
+        end
+    end
+    return nil
+end
+
+-- ChallengeBoss:InvokeServer("alien")  (yields, so it runs in its own thread)
+local function enterBossGate(id)
+    local remote = getNetworkRemote("ChallengeBoss")
+    if not remote then
+        warn("[Seoul Hub] ChallengeBoss remote not found")
+        return
+    end
+
+    queueReload()
+    dbg("ChallengeBoss:InvokeServer(" .. tostring(id) .. ")")
+    task.spawn(function()
+        local packed = table.pack(pcall(function() return remote:InvokeServer(id) end))
+        local parts = {}
+        for i = 2, packed.n do parts[#parts + 1] = serialize(packed[i]) end
+        dbg("ChallengeBoss(" .. tostring(id) .. ") -> ok=" .. tostring(packed[1]) .. ", result=" .. table.concat(parts, ", "))
+    end)
+end
+
+-- ChallengeBoss is refused inside the boss place, so go back to the overworld first.
+-- The queued script reloads there and (with Auto Boss on) enters the gate again.
+local function returnToOverworld()
+    queueReload()
+    dbg("Returning to the overworld: TeleportService:Teleport(" .. LOBBY_PLACE .. ")")
+    local ok, err = pcall(function()
+        TeleportService:Teleport(LOBBY_PLACE, LocalPlayer)
+    end)
+    dbg("Teleport call finished | ok=" .. tostring(ok) .. (ok and "" or (", error=" .. tostring(err))))
+    if not ok then
+        warn("[Seoul Hub] Teleport to the overworld failed: " .. tostring(err))
+    end
+end
+
+local function resetBossStage()
+    local B = State.Boss
+    B.stage = "idle"
+    B.model = nil
+    B.chest = nil
+    B.victory = false
+    B.opened = false
+    B.failed = false
+    B.engaged = false
+    B.notified = false
+    B.deadAt = nil
+    B.idleSince = tick()
+    State.Fight = nil
+end
+resetBossStage()
+
+-- MatchResults_OutcomeBanner: ("victory", false) -> boss defeated, go for the chest
+connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
+    if not State.AutoBoss then return end
+    local B = State.Boss
+    local o = tostring(outcome):lower()
+    dbg("MatchResults_OutcomeBanner: " .. o .. " (boss stage: " .. B.stage .. ")")
+
+    if o == "victory" then
+        if B.stage == "fighting" then
+            B.victory = true
+        elseif B.stage == "idle" and BOSS_PLACES[game.PlaceId] then
+            -- the fight was already over when we looked for the boss: go straight to the chest
+            B.stage = "chest"
+            B.chestStart = tick()
+        end
+    elseif o:find("defeat") or o:find("lose") or o:find("fail") then
+        if B.stage == "fighting" then
+            B.failed = true
+            B.stage = "completed"
+        end
+    end
+end)
+
+-- MatchResults_Open: fires after the chest was opened -> Boss = Completed
+connectNetworkEvent("MatchResults_Open", function()
+    if not State.AutoBoss then return end
+    local B = State.Boss
+    dbg("MatchResults_Open received (boss stage: " .. B.stage .. ")")
+    if B.stage == "opening" then
+        B.opened = true
+    end
+end)
+
+local function bossStep()
+    local B = State.Boss
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local now = tick()
+
+    ------------------------------------------------ idle
+    if B.stage == "idle" then
+        if BOSS_PLACES[game.PlaceId] then
+            -- boss place: find workspace.<id>_boss
+            local boss = findBoss()
+            if not boss then
+                if now - B.idleSince > IDLE_REENTER and now - B.enterAt > GATE_COOLDOWN then
+                    B.enterAt = now
+                    returnToOverworld()
+                end
+                return
+            end
+            if not root then return end
+
+            B.model = boss
+            B.lastId = bossIdOf(boss) or B.lastId
+            dbg("boss found:", boss:GetFullName(), "| id:", B.lastId)
+
+            -- teleport to the boss, then attack like Auto Farm (attack, wait, claim drops)
+            root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0)
+            task.wait(TELEPORT_SLEEP)
+            if not isAlive(boss) then return end
+
+            State.Fight = {
+                model = boss,
+                name = boss.Name,
+                start = tick(),
+                killed = false,
+                killAt = 0,
+                lastDropAt = 0,
+                dropsSinceKill = false,
+                pending = nil,
+                isBoss = true,
+            }
+            B.stage = "fighting"
+            B.start = tick()
+            B.engaged = false
+            B.lastTry = 0
+            B.victory = false
+            B.opened = false
+            B.failed = false
+            B.deadAt = nil
+        else
+            -- lobby: enter the boss gate with the selected map id
+            local id = (State.BossMap ~= "" and State.BossMap) or B.lastId
+            if not id then return end
+            if now - B.enterAt < GATE_COOLDOWN then return end
+            B.enterAt = now
+            enterBossGate(id)
+        end
+        return
+    end
+
+    ------------------------------------------------ fighting
+    if B.stage == "fighting" then
+        local boss = B.model
+
+        if B.victory then
+            dbg("victory banner seen -> waiting for the chest")
+            B.stage = "chest"
+            B.chestStart = now
+            return
+        end
+
+        -- send the attack order (retry until the pack exists), re-send now and then
+        if not B.engaged then
+            if now - B.lastTry >= 1 then
+                B.lastTry = now
+                if boss and isAlive(boss) and attackEnemy(boss) then
+                    B.engaged = true
+                    B.engagedAt = now
+                    dbg("boss engaged (attack order sent)")
+                end
+            end
+        elseif boss and isAlive(boss) and now - B.engagedAt >= BOSS_REENGAGE then
+            B.engagedAt = now
+            dbg("re-sending the attack order")
+            attackEnemy(boss)
+        end
+
+        -- boss is gone but no banner yet: give the banner a few seconds, then look for the chest
+        if not (boss and isAlive(boss)) then
+            if not B.deadAt then
+                dbg("boss is gone, waiting for the victory banner")
+                B.deadAt = now
+            end
+            if now - B.deadAt > 8 then
+                B.stage = "chest"
+                B.chestStart = now
+                return
+            end
+        end
+
+        if now - B.start > BOSS_TIMEOUT then
+            warn("[Seoul Hub] Boss fight timed out")
+            B.failed = true
+            B.stage = "completed"
+        end
+        return
+    end
+
+    ------------------------------------------------ chest (wait for workspace.Maps.primary.World1Chest)
+    if B.stage == "chest" then
+        local chest = findChest()
+        if not chest then
+            -- the chest model may never exist: the run id from the match events is enough
+            if now - B.chestStart >= CHEST_GRACE and #chestCandidates(nil) > 0 then
+                dbg("no chest model after " .. CHEST_GRACE .. "s, opening by id")
+                B.chest = nil
+                B.stage = "opening"
+                B.openAt = 0
+                B.openTries = 0
+                B.opened = false
+                return
+            end
+            if now - B.chestStart > CHEST_WAIT then
+                warn("[Seoul Hub] Chest not found after the victory")
+                B.failed = true
+                B.stage = "completed"
+            end
+            return
+        end
+
+        if root then
+            pcall(function() root.CFrame = chest:GetPivot() + Vector3.new(0, 3, 0) end)
+        end
+        dbg("chest found:", chest:GetFullName())
+        B.chest = chest
+        B.stage = "opening"
+        B.openAt = 0
+        B.openTries = 0
+        B.opened = false
+        return
+    end
+
+    ------------------------------------------------ opening (OpenChest -> wait for MatchResults_Open)
+    if B.stage == "opening" then
+        if B.opened then
+            dbg("chest opened (MatchResults_Open) -> boss completed")
+            B.stage = "completed"
+            return
+        end
+        if now - B.openAt < OPEN_RETRY then return end
+
+        if B.openTries >= OPEN_MAX_TRIES then
+            warn("[Seoul Hub] Chest did not open, continuing anyway")
+            B.failed = true
+            B.stage = "completed"
+            return
+        end
+
+        B.openTries += 1
+        B.openAt = now
+        openChest(B.chest, B.openTries)
+        return
+    end
+
+    ------------------------------------------------ completed
+    if B.stage == "completed" then
+        if not B.notified then
+            B.notified = true
+            WindUI:Notify({
+                Title = "Auto Boss",
+                Content = B.failed and "Boss run ended without a clear result." or "Boss completed!",
+                Duration = 3,
+                Icon = "check",
+            })
+        end
+
+        if BOSS_PLACES[game.PlaceId] then
+            -- boss completed: teleport back to the overworld (retried every GATE_COOLDOWN if it did not go through)
+            if now - B.enterAt >= GATE_COOLDOWN then
+                B.enterAt = now
+                returnToOverworld()
+            end
+        else
+            -- already in the overworld: start over (Auto Boss enters the gate again)
+            resetBossStage()
+        end
+        return
+    end
+end
+
+task.spawn(function()
+    local lastStage
+    while State.Running do
+        task.wait(0.5)
+        if State.AutoBoss then
+            local ok, err = pcall(bossStep)
+            if not ok then warn("[Seoul Hub] AutoBoss error: " .. tostring(err)) end
+
+            if State.Boss.stage ~= lastStage then
+                lastStage = State.Boss.stage
+                dbg("Boss stage -> " .. lastStage)
+            end
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- Tabs
+----------------------------------------------------------------
+local MainSection = Window:Section({ Title = "Main", Opened = true })
+local AutoTab = MainSection:Tab({ Title = "Auto", Icon = "sparkles", Locked = false })
+
+AutoTab:Section({ Title = "Auto Farm", Box = false, Opened = true })
+
+local EnemyDropdown
+local CurrentMap = detectMap()
+local SelectedEnemyNames = {}
+
+local function currentEnemyOptions()
+    local list = {}
+    for _, e in ipairs(MapEnemies[CurrentMap] or {}) do
+        table.insert(list, e[1])
+    end
+    return list
+end
+
+local function describeEnemies()
+    local mapText = CurrentMap and MapDisplay[CurrentMap] or "Unknown"
+    local sel = (#SelectedEnemyNames == 0) and "None" or table.concat(SelectedEnemyNames, ", ")
+    return "Map: " .. mapText .. " | Selected: " .. sel
+end
+
+local function updateEnemyDesc()
+    pcall(function()
+        if EnemyDropdown and EnemyDropdown.SetDesc then
+            EnemyDropdown:SetDesc(describeEnemies())
+        end
+    end)
+end
+
+-- display names -> farm state (keeps the dropdown order so the rotation is predictable)
+local function setEnemySelection(displays)
+    local chosen = {}
+    for _, d in ipairs(displays) do chosen[d] = true end
+
+    State.TargetNames = {}
+    State.TypeOrder = {}
+    SelectedEnemyNames = {}
+
+    for _, e in ipairs(AllEnemyList) do
+        if chosen[e[1]] and (CurrentMap == nil or e[3] == CurrentMap) then
+            State.TargetNames[e[2]] = true
+            table.insert(State.TypeOrder, e[2])
+            table.insert(SelectedEnemyNames, e[1])
+        end
+    end
+
+    State.TypeCursor = 1
+    State.LastTypeIdx = 1
+    updateEnemyDesc()
+end
+
+EnemyDropdown = AutoTab:Dropdown({
+    Title = "Select Enemies",
+    Flag = "TargetEnemiesDropdown",
+    Desc = describeEnemies(),
+    Values = currentEnemyOptions(),
+    Value = {},
+    Multi = true,
+    AllowNone = true,
+    Callback = function(option)
+        setEnemySelection(normalizeList(option))
+    end
+})
+
+-- Map changed (you walked / teleported to another map): swap the enemy list
+local function applyMap(id)
+    if not id or id == CurrentMap then return end
+    CurrentMap = id
+    dbg("map changed ->", id)
+
+    local options = currentEnemyOptions()
+    local valid = {}
+    for _, o in ipairs(options) do valid[o] = true end
+
+    -- keep only the selected enemies that exist on the new map
+    local keep = {}
+    for _, d in ipairs(SelectedEnemyNames) do
+        if valid[d] then table.insert(keep, d) end
+    end
+
+    pcall(function() EnemyDropdown:Refresh(options) end)
+    pcall(function()
+        if EnemyDropdown.Select then
+            EnemyDropdown:Select(keep)
+        elseif EnemyDropdown.SetValue then
+            EnemyDropdown:SetValue(keep)
+        end
+    end)
+    setEnemySelection(keep)
+
+    WindUI:Notify({
+        Title = "Map Detected",
+        Content = MapDisplay[id] .. " - enemy list updated.",
+        Duration = 3,
+        Icon = "map",
+    })
+end
+
+task.spawn(function()
+    while State.Running do
+        applyMap(detectMap()) -- ignores nil (loading screens / boss place) and unchanged maps
+        task.wait(1.5)
+    end
+end)
+
+AutoTab:Toggle({
+    Title = "Auto Farm",
+    Flag = "AutoFarmToggle",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.AutoFarm = state
+        State.Fight = nil
+        State.TypeCursor = 1
+        if state and #State.TypeOrder == 0 then
+            WindUI:Notify({
+                Title = "Auto Farm",
+                Content = "Select at least one enemy first.",
+                Duration = 3,
+                Icon = "ban",
+            })
+        end
+        if state and not Mods.Ready then
+            WindUI:Notify({
+                Title = "Auto Farm",
+                Content = "Could not load the game modules (Packs / replicator).",
+                Duration = 5,
+                Icon = "ban",
+            })
+        end
+        if state and State.AutoBoss then
+            WindUI:Notify({
+                Title = "Auto Farm",
+                Content = "Paused while Auto Boss is on.",
+                Duration = 3,
+                Icon = "info",
+            })
+        end
+    end
+})
+
+----------------------------------------------------------------
+-- Auto Boss (UI)
+----------------------------------------------------------------
+AutoTab:Section({ Title = "Auto Boss", Box = false, Opened = true })
+
+local BossDropdown
+BossDropdown = AutoTab:Dropdown({
+    Title = "Select Boss Map",
+    Flag = "BossMapDropdown",
+    Desc = "Selected: None",
+    Values = BossMapOptions,
+    Value = "",
+    Callback = function(option)
+        local display = normalizeList(option)[1]
+        State.BossMap = display and BossIdByDisplay[display] or ""
+        pcall(function()
+            if BossDropdown and BossDropdown.SetDesc then
+                BossDropdown:SetDesc("Selected: " .. (display or "None"))
+            end
+        end)
+    end
+})
+
+AutoTab:Toggle({
+    Title = "Auto Boss",
+    Flag = "AutoBossToggle",
+    Desc = "Overworld: enters the gate. Boss place: fights, claims drops, opens the chest, then returns to the overworld.",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.AutoBoss = state
+        resetBossStage()
+
+        if state then
+            startSniffer()
+            if State.BossMap == "" and not BOSS_PLACES[game.PlaceId] then
+                WindUI:Notify({
+                    Title = "Auto Boss",
+                    Content = "Select a boss map first.",
+                    Duration = 3,
+                    Icon = "ban",
+                })
+            end
+            if State.AutoFarm then
+                WindUI:Notify({
+                    Title = "Auto Boss",
+                    Content = "Auto Farm is paused while Auto Boss is on.",
+                    Duration = 3,
+                    Icon = "info",
+                })
+            end
+        end
+    end
+})
+
+----------------------------------------------------------------
+-- Player tab
+----------------------------------------------------------------
+local Player = Window:Tab({ Title = "Player", Icon = "user", Locked = false })
+
+Player:Section({ Title = "Movement", Box = false, Opened = true })
+
+Player:Input({
+    Title = "Custom Walk Speed",
+    Flag = "CustomWalkSpeed",
+    Value = "30",
+    Type = "Input",
+    Placeholder = "Enter Speed...",
+    Callback = function(input)
+        local parsed = tonumber(input)
+        if parsed then
+            State.WalkSpeed = parsed
+        end
+    end
+})
+
+Player:Toggle({
+    Title = "Walk Speed",
+    Flag = "WalkSpeedToggle",
+    Desc = "Applies custom walk speed.",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.SpeedEnabled = state
+        if state then
+            saveOriginal(getHumanoid())
+        else
+            restoreOriginal()
+        end
+    end
+})
+
+task.spawn(function()
+    while State.Running and task.wait(0.1) do
+        if State.SpeedEnabled then
+            local hum = getHumanoid()
+            if hum then
+                saveOriginal(hum) -- also handles respawns while enabled
+                if hum.WalkSpeed ~= State.WalkSpeed then
+                    hum.WalkSpeed = State.WalkSpeed
+                end
+            end
+        end
+    end
+end)
+
+Player:Section({ Title = "Ability", Box = false, Opened = true })
+
+Player:Toggle({
+    Title = "Infinite Jump",
+    Flag = "InfiniteJumpToggle",
+    Desc = "Allows you to jump endlessly in mid-air.",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.InfiniteJump = state
+    end
+})
+
+table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if State.InfiniteJump and input.KeyCode == Enum.KeyCode.Space then
+        local hum = getHumanoid()
+        if hum then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end))
+
+----------------------------------------------------------------
+-- Misc tab
+----------------------------------------------------------------
+local Misc = Window:Tab({ Title = "Misc", Icon = "settings", Locked = false })
+Misc:Section({ Title = "Miscellaneous", Box = false, Opened = true })
+
+-- Hide / Show Menu
+Misc:Keybind({
+    Title = "Hide / Show Menu",
+    Value = "K",
+    Callback = function(v)
+        State.ToggleKey = v
+        pcall(function()
+            Window:SetToggleKey(Enum.KeyCode[v] or v)
+        end)
+    end
+})
+
+-- Anti AFK (always on)
+table.insert(State.Connections, LocalPlayer.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+        task.wait(0.1)
+        VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+    end)
+end))
+
+-- Auto Rejoin
+Misc:Toggle({
+    Title = "Rejoin",
+    Flag = "AutoRejoinToggle",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = State.AutoRejoin,
+    Callback = function(state)
+        State.AutoRejoin = state
+    end
+})
+
+local function rejoin()
+    if not State.Running or State.Rejoining or not State.AutoRejoin then return end
+    State.Rejoining = true
+
+    -- re-run the script after the teleport (queued only once)
+    queueReload()
+
+    task.wait(2)
+
+    -- try the same server first, then any server
+    local ok = pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+    end)
+    if not ok then
+        pcall(function()
+            TeleportService:Teleport(game.PlaceId, LocalPlayer)
+        end)
+    end
+
+    -- allow another attempt if the teleport did not go through
+    task.wait(15)
+    State.Rejoining = false
+end
+
+local function hasErrorPrompt()
+    local ok, result = pcall(function()
+        local gui = CoreGui:FindFirstChild("RobloxPromptGui")
+        local overlay = gui and gui:FindFirstChild("promptOverlay")
+        return overlay ~= nil and overlay:FindFirstChild("ErrorPrompt") ~= nil
+    end)
+    return ok and result
+end
+
+-- Method 1: error prompt appears
+task.spawn(function()
+    local ok, overlay = pcall(function()
+        return CoreGui:WaitForChild("RobloxPromptGui", 10):WaitForChild("promptOverlay", 10)
+    end)
+    if ok and overlay then
+        table.insert(State.Connections, overlay.ChildAdded:Connect(function(child)
+            if child.Name == "ErrorPrompt" then
+                rejoin()
+            end
+        end))
+    end
+end)
+
+-- Method 2: GuiService error message
+table.insert(State.Connections, GuiService.ErrorMessageChanged:Connect(function(msg)
+    if msg and msg ~= "" then
+        rejoin()
+    end
+end))
+
+-- Method 3: polling backup
+task.spawn(function()
+    while State.Running and task.wait(1) do
+        if State.AutoRejoin and not State.Rejoining and hasErrorPrompt() then
+            rejoin()
+        end
+    end
+end)
+
+-- Retry if the teleport itself fails
+table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function()
+    rejoin()
+end))
+
+-- Anti Lag
+local SavedProps = setmetatable({}, { __mode = "k" }) -- [instance][property] = original
+local SavedGlobals = {}
+
+local function setProp(inst, prop, value)
+    pcall(function()
+        local props = SavedProps[inst]
+        if not props then
+            props = {}
+            SavedProps[inst] = props
+        end
+        if props[prop] == nil then
+            props[prop] = inst[prop]
+        end
+        inst[prop] = value
+    end)
+end
+
+local function antiLagInstance(inst)
+    if inst:IsA("BasePart") and not inst:IsA("Terrain") then
+        setProp(inst, "Material", Enum.Material.Plastic)
+        setProp(inst, "Reflectance", 0)
+        setProp(inst, "CastShadow", false)
+    elseif inst:IsA("Decal") or inst:IsA("Texture") then
+        setProp(inst, "Transparency", 1)
+    elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+        or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
+        setProp(inst, "Enabled", false)
+    elseif inst:IsA("Explosion") then
+        setProp(inst, "BlastPressure", 1)
+        setProp(inst, "BlastRadius", 1)
+    elseif inst:IsA("PostEffect") then -- Blur, Bloom, SunRays, ColorCorrection, DepthOfField
+        setProp(inst, "Enabled", false)
+    elseif inst:IsA("Atmosphere") then
+        setProp(inst, "Density", 0)
+    end
+end
+
+local function applyGlobals()
+    pcall(function()
+        SavedGlobals.GlobalShadows = Lighting.GlobalShadows
+        SavedGlobals.FogEnd = Lighting.FogEnd
+        SavedGlobals.Quality = settings().Rendering.QualityLevel
+
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+
+        if Terrain then
+            SavedGlobals.WaveSize = Terrain.WaterWaveSize
+            SavedGlobals.WaveSpeed = Terrain.WaterWaveSpeed
+            SavedGlobals.WaterReflectance = Terrain.WaterReflectance
+            SavedGlobals.WaterTransparency = Terrain.WaterTransparency
+
+            Terrain.WaterWaveSize = 0
+            Terrain.WaterWaveSpeed = 0
+            Terrain.WaterReflectance = 0
+            Terrain.WaterTransparency = 0
+        end
+    end)
+end
+
+local function restoreGlobals()
+    pcall(function()
+        if SavedGlobals.GlobalShadows ~= nil then Lighting.GlobalShadows = SavedGlobals.GlobalShadows end
+        if SavedGlobals.FogEnd ~= nil then Lighting.FogEnd = SavedGlobals.FogEnd end
+        if SavedGlobals.Quality ~= nil then settings().Rendering.QualityLevel = SavedGlobals.Quality end
+        if Terrain and SavedGlobals.WaveSize ~= nil then
+            Terrain.WaterWaveSize = SavedGlobals.WaveSize
+            Terrain.WaterWaveSpeed = SavedGlobals.WaveSpeed
+            Terrain.WaterReflectance = SavedGlobals.WaterReflectance
+            Terrain.WaterTransparency = SavedGlobals.WaterTransparency
+        end
+        table.clear(SavedGlobals)
+    end)
+end
+
+local function restoreAntiLag()
+    for inst, props in pairs(SavedProps) do
+        for prop, value in pairs(props) do
+            pcall(function() inst[prop] = value end)
+        end
+    end
+    table.clear(SavedProps)
+    restoreGlobals()
+end
+
+local function setAntiLag(on)
+    if State.AntiLag == on then return end
+    State.AntiLag = on
+
+    if not on then
+        restoreAntiLag()
+        return
+    end
+
+    applyGlobals()
+
+    task.spawn(function()
+        local count = 0
+        for _, root in ipairs({ workspace, Lighting }) do
+            for _, inst in ipairs(root:GetDescendants()) do
+                if not State.AntiLag or not State.Running then return end
+                antiLagInstance(inst)
+                count += 1
+                if count % 400 == 0 then task.wait() end -- avoid freezing
+            end
+        end
+    end)
+end
+
+-- apply to anything that spawns later
+table.insert(State.Connections, workspace.DescendantAdded:Connect(function(inst)
+    if State.AntiLag then
+        antiLagInstance(inst)
+    end
+end))
+
+RestoreAllGraphics = function()
+    State.AntiLag = false
+    restoreAntiLag()
+end
+
+Misc:Toggle({
+    Title = "Boost FPS",
+    Flag = "AntiLagToggle",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        setAntiLag(state)
+    end
+})
+
+----------------------------------------------------------------
+-- Config
+----------------------------------------------------------------
+Misc:Section({ Title = "Debug", Box = false, Opened = true })
+
+Misc:Toggle({
+    Title = "Debug Mode",
+    Flag = "DebugToggle",
+    Desc = "Prints everything the hub does to the executor console (F9).",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.Debug = state
+        if state then
+            startSniffer()
+            dbg("Debug mode ON | place", game.PlaceId, "| boss place:", tostring(BOSS_PLACES[game.PlaceId] == true), "| JobId", game.JobId)
+        else
+            print("[Seoul Hub][debug] Debug mode OFF")
+        end
+    end
+})
+
+-- heartbeat: one line with the whole state every 5 seconds while Debug Mode is on
+task.spawn(function()
+    while State.Running do
+        task.wait(5)
+        if State.Debug then
+            local B = State.Boss
+            local fight = State.Fight
+            dbg("state | map=" .. tostring(CurrentMap)
+                .. " | autoFarm=" .. tostring(State.AutoFarm) .. " (enemies: " .. table.concat(SelectedEnemyNames, ",") .. ")"
+                .. " | autoBoss=" .. tostring(State.AutoBoss) .. " bossMap=" .. tostring(State.BossMap)
+                .. " stage=" .. tostring(B.stage) .. " victory=" .. tostring(B.victory)
+                .. " | fight=" .. (fight and (fight.name .. " killed=" .. tostring(fight.killed)) or "none")
+                .. " | mods=" .. tostring(Mods.Ready))
+        end
+    end
+end)
+
+Misc:Section({ Title = "Config", Box = false, Opened = true })
+
+local BasePath = "WindUI/Seoul Hub/config/"
+local AutoLoadPath = BasePath .. "autoload.txt"
+
+if not isfolder(BasePath) then
+    makefolder(BasePath)
+end
+
+local function GetConfig()
+    local files = {}
+    if listfiles then
+        for _, file in ipairs(listfiles(BasePath)) do
+            local name = file:match("[/\\]([^/\\]+)$") or file
+            if name:match("%.json$") then
+                table.insert(files, (name:gsub("%.json$", "")))
+            end
+        end
+    end
+    return files
+end
+
+local ConfigManager = Window.ConfigManager
+
+Misc:Input({
+    Title = "Config Name",
+    Value = "",
+    Type = "Input",
+    Placeholder = "Config Name...",
+    Callback = function(input)
+        State.ConfigName = input
+    end
+})
+
+local ConfigSelect = Misc:Dropdown({
+    Title = "Select Config",
+    Values = GetConfig(),
+    Value = "",
+    Callback = function(option)
+        State.SelectedConfig = option
+    end
+})
+
+local function refreshConfigs()
+    pcall(function()
+        ConfigSelect:Refresh(GetConfig())
+    end)
+end
+
+Misc:Button({
+    Title = "Save Config",
+    Desc = "Save current settings to the inputted name.",
+    Locked = false,
+    Callback = function()
+        local nameToSave = (State.ConfigName ~= "" and State.ConfigName) or State.SelectedConfig
+        if nameToSave and nameToSave ~= "" then
+            local currentConfig = ConfigManager:CreateConfig(nameToSave)
+            currentConfig:Save()
+            refreshConfigs()
+            WindUI:Notify({ Title = "Config Saved", Content = "Updated: " .. nameToSave, Duration = 3, Icon = "file-check" })
+        else
+            WindUI:Notify({ Title = "Error", Content = "Please enter or select a config name.", Duration = 3, Icon = "ban" })
+        end
+    end
+})
+
+Misc:Button({
+    Title = "Load Config",
+    Desc = "Load settings from the selected config.",
+    Locked = false,
+    Callback = function()
+        if not State.SelectedConfig or State.SelectedConfig == "" then
+            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
+            return
+        end
+
+        local currentConfig = ConfigManager:CreateConfig(State.SelectedConfig)
+        currentConfig:Load()
+        WindUI:Notify({ Title = "Loaded", Content = "Config loaded: " .. State.SelectedConfig, Duration = 3, Icon = "file-check" })
+    end
+})
+
+Misc:Button({
+    Title = "Set Auto Load",
+    Desc = "Automatically load this config on script startup.",
+    Locked = false,
+    Callback = function()
+        if not State.SelectedConfig or State.SelectedConfig == "" then
+            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
+            return
+        end
+
+        if writefile then
+            writefile(AutoLoadPath, State.SelectedConfig)
+            WindUI:Notify({ Title = "Auto Load Set", Content = "'" .. State.SelectedConfig .. "' will load on startup.", Duration = 3, Icon = "check" })
+        end
+    end
+})
+
+Misc:Button({
+    Title = "Delete Config",
+    Desc = "Permanently remove the config file.",
+    Locked = false,
+    Callback = function()
+        if not State.SelectedConfig or State.SelectedConfig == "" then
+            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
+            return
+        end
+
+        local currentConfig = ConfigManager:CreateConfig(State.SelectedConfig)
+        currentConfig:Delete()
+
+        if isfile and isfile(AutoLoadPath) and readfile(AutoLoadPath) == State.SelectedConfig then
+            delfile(AutoLoadPath)
+        end
+
+        WindUI:Notify({ Title = "Deleted", Content = "Removed configuration file.", Duration = 3, Icon = "trash-2" })
+
+        State.SelectedConfig = ""
+        refreshConfigs()
+        pcall(function()
+            if ConfigSelect.Select then
+                ConfigSelect:Select("")
+            elseif ConfigSelect.SetValue then
+                ConfigSelect:SetValue("")
+            end
+        end)
+    end
+})
+
+-- Auto load on startup (runs last, so every element already exists)
+task.spawn(function()
+    if isfile and isfile(AutoLoadPath) then
+        local autoConfigName = readfile(AutoLoadPath)
+        if autoConfigName and autoConfigName ~= "" then
+            local currentConfig = ConfigManager:CreateConfig(autoConfigName)
+            local success = pcall(function() currentConfig:Load() end)
+
+            if success then
+                State.SelectedConfig = autoConfigName
+                WindUI:Notify({ Title = "Auto-Loaded", Content = "Automatically loaded config: " .. autoConfigName, Duration = 3, Icon = "zap" })
+            end
+        end
+    end
+end)
