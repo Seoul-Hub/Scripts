@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v2.8",
+    Title = "v2.9",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -458,32 +458,34 @@ end
 -- Not in the Select Enemies list, but still a known mob (counts as an unselected enemy nearby)
 KnownEnemyNames["marine_lieutenant"] = true
 
--- Which map is the player standing in? = the map whose spawn point is closest.
--- Spawn points live in workspace.Maps.<id>.Waypoints: "spawn" (most maps), "WorldSpawn" (ninja).
+-- Which map is the player standing in? = the map with the closest point.
+-- Every point under workspace.Maps.<id>.Waypoints counts (spawn, WorldSpawn, camps, ...), not only
+-- the spawn: a big map (like the ninja map) can have its farm areas much closer to another map's spawn.
 local SPAWN_NAMES = { "spawn", "WorldSpawn" }
 
--- every spawn position of one map (known names first, then anything with "spawn" in its name)
-local function getSpawnPositions(map)
-    local positions = {}
+-- every point of one map: spawns first, then every part / attachment inside Waypoints
+local function getMapPoints(map)
+    local points = {}
     local waypoints = map and map:FindFirstChild("Waypoints")
-    if not waypoints then return positions end
+    if not waypoints then return points end
 
     local seen = {}
     local function add(inst)
         if inst and not seen[inst] then
             seen[inst] = true
             local pos = getInstancePos(inst)
-            if pos then table.insert(positions, pos) end
+            if pos then table.insert(points, pos) end
         end
     end
 
     for _, name in ipairs(SPAWN_NAMES) do
         add(waypoints:FindFirstChild(name))
     end
-    for _, child in ipairs(waypoints:GetChildren()) do
-        if child.Name:lower():find("spawn") then add(child) end
+    add(waypoints) -- a Part / Model used directly as the waypoints holder
+    for _, d in ipairs(waypoints:GetDescendants()) do
+        if d:IsA("BasePart") or d:IsA("Attachment") then add(d) end
     end
-    return positions
+    return points
 end
 
 local function detectMap()
@@ -495,7 +497,7 @@ local function detectMap()
 
         local best, bestDist
         for _, mapId in ipairs(MapOrder) do
-            for _, pos in ipairs(getSpawnPositions(maps:FindFirstChild(mapId))) do
+            for _, pos in ipairs(getMapPoints(maps:FindFirstChild(mapId))) do
                 local dist = (pos - root.Position).Magnitude
                 if not bestDist or dist < bestDist then
                     best, bestDist = mapId, dist
