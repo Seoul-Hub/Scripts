@@ -723,6 +723,7 @@ local function loadMods(timeout)
         Mods.World, Mods.Components, Mods.Packs, Mods.Replicator, Mods.Query = World, Components, Packs, Replicator, query
     end)
     Mods.Ready = ok and Mods.Query ~= nil
+    if not ok then Mods.lastErr = tostring(err) end
     return Mods.Ready
 end
 
@@ -1410,6 +1411,16 @@ local function snapshotEnemies()
             end
         end
     end
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") then set[child] = true end
+    end
+    if Mods.Ready then
+        pcall(function()
+            for _, m in Mods.Query do
+                if typeof(m) == "Instance" and m:IsA("Model") then set[m] = true end
+            end
+        end)
+    end
     return set
 end
 
@@ -1556,6 +1567,20 @@ local function nextAdd(fromPos, now, onlyCoffins)
     end
     for _, child in ipairs(workspace:GetChildren()) do
         if isCoffinName(child.Name) then consider(child) end -- coffins can spawn straight in workspace
+    end
+    -- Curse City: Veil Vessels
+    local veil = getVeilFolder()
+    if veil then
+        for _, child in ipairs(veil:GetChildren()) do consider(child) end
+    end
+    -- any NEW enemy the game itself knows (ECS), wherever it spawns and whatever it is called
+    -- (models that existed when the fight started are in B.baseline and are ignored)
+    if Mods.Ready then
+        pcall(function()
+            for _, m in Mods.Query do
+                if typeof(m) == "Instance" and m:IsA("Model") then consider(m) end
+            end
+        end)
     end
     return best, bestDist
 end
@@ -2645,7 +2670,10 @@ do
         else
             R.skipped[t.model] = tick()
             State.Fight = nil
-            warn("[Seoul Hub] Raid: could not engage " .. t.name .. ", skipping it for a while")
+            warn("[Seoul Hub] Raid: could not engage " .. t.name .. ", skipping it for a while"
+                .. " | modules=" .. tostring(Mods.Ready)
+                .. " | ecsEntity=" .. tostring(entityOfModel(t.model) ~= nil)
+                .. " | modErr=" .. tostring(Mods.lastErr))
         end
         return true
     end
@@ -2753,11 +2781,31 @@ do
     end
 
     function R.finish(failed)
+        R.notify("Auto Solo Raid", failed and "Raid ended without a clear result." or "Raid complete!", "check")
+
+        -- reset everything: back to Stage 1
         R.stage = "completed"
         R.stageAt = tick()
+        R.stageNo = 1
+        R.stageClear = false
+        R.isBoss = false
+        R.bossSeen = false
+        R.sawEnemies = false
+        R.noEnemiesAt = nil
+        R.warnedNone, R.warnedIntro = false, false
         R.target = nil
         State.Fight = nil
-        R.notify("Auto Solo Raid", failed and "Raid ended without a clear result." or "Raid complete!", "check")
+        table.clear(R.skipped)
+        R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
+        R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
+        R.finishAt = 0
+        R.introAt, R.cometAt, R.wallAt, R.handledAt, R.readyAt = 0, 0, 0, 0, 0
+        R.cometPos, R.cometGoAt = nil, nil
+        R.cardsSeenAt = nil
+        R.inTransition = false
+        R.wasAtSpawn = false
+        R.setStatus("cleared, back to stage 1")
+
         if State.AutoRepeat then R.sendRetry() end
     end
 
@@ -2823,11 +2871,13 @@ do
             local ev = math.max(R.introAt, R.cometAt)
             if ev > R.handledAt and ev >= R.readyAt then
                 R.handledAt = ev
-                reason = (R.introAt >= R.cometAt) and "spawn intro animation" or "PlayEffect"
+                if R.stage == "waitSpawn" or not R.isBoss then
+                    reason = (R.introAt >= R.cometAt) and "spawn intro animation" or "PlayEffect"
+                end
             end
 
             local atSpawn = R.atSpawn(root)
-            if atSpawn and not R.wasAtSpawn then
+            if atSpawn and not R.wasAtSpawn and (R.stage == "waitSpawn" or not R.isBoss) then
                 reason = reason or "standing on the SpawnLocation" -- just arrived on the SpawnLocation
             end
             R.wasAtSpawn = atSpawn
