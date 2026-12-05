@@ -2043,35 +2043,205 @@ AutoTab:Toggle({
 })
 
 ----------------------------------------------------------------
--- RAID CARDS FIX  (one block)
---
--- PASTE THIS inside the Raid `do ... end` section, RIGHT ABOVE the last loop:
---
---     task.spawn(function()
---         while State.Running do
---             task.wait(0.2) -- was 0.5
---             if State.AutoSolo then
---                 local ok, err = pcall(R.step)
---
--- (RaidTab already exists at that point, so the "Dump Cards" button can be added.)
---
--- What it does
---  1) Finds the cards that are REALLY offered (no more random guessing):
---       a) on screen: card names / frames that sit inside a clickable button
---       b) in the server events: an event carrying 2 - 4 card ids = the offer
---  2) Votes with one of those cards (Raid_VoteCard), and presses the card button as a backup
---  3) As soon as the card screen has been visible for CARD_UI_WAIT seconds, it chooses a card
---     (also covers the "8 s without enemies" case when the enemy list is wrong / enemies linger)
---  4) "Dump Cards (F9)" button: prints what the card screen / events look like
+-- Raid tab
 ----------------------------------------------------------------
 do
-    local CARD_UI_WAIT = 2 -- seconds the card screen must stay visible before voting
+    local R = {
+        -- idle -> waitSpawn -> fighting -> (card + next stage) -> waitSpawn -> ... -> chest -> completed
+        stage = "idle",
+        stageAt = 0,
+        entered = false,        -- Entry Raid was already sent for this toggle
+        victory = false,        -- MatchResults_OutcomeBanner("victory")
+        defeat = false,
+        openedEvent = false,    -- MatchResults_Open
+        rewardShown = false,    -- ResourcesGet_Show("chest:...")
+        bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
+        stageNo = 1,            -- which stage we are in (1, 2, 3, boss stage = 4 / last)
+        stageClear = false,     -- true after the card was chosen: the stage is cleared, the next one is loading
+        isBoss = false,         -- a boss was detected in this stage = Boss Stage
+        wallAt = 0,             -- last PlayEffect "WallClose"
+        inTransition = false,   -- TeleportTransition_Begin .. _Arrive (the game moves everyone to the next stage)
+        transitionAt = 0,
+        introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
+        introFrom = 0,
+        cometAt = 0,            -- last PlayEffect "EnemySpawnComet" (a wave is about to spawn)
+        cometPos = nil,         -- where that comet landed = where the enemies appear
+        readyAt = 0,            -- when the current stage began (Raid_ReadyNextStage sent / raid entered)
+        handledAt = 0,          -- timestamp of the last intro / comet that already reset the state
+        wasAtSpawn = false,     -- the player stood on the SpawnLocation in the previous step
+        outAt = nil,            -- since when workspace.Maps.primary is gone
+        sawEnemies = false,     -- an enemy was seen in the current stage
+        fightAt = 0,            -- when the current stage started fighting
+        noEnemiesAt = nil,
+        target = nil,           -- { model, start, lastAttack, rank, timeout }
+        skipped = setmetatable({}, { __mode = "k" }),
+        baseline = setmetatable({}, { __mode = "k" }),
+        lastVote = 0,
+        voteCount = 0,
+        seenCards = {},         -- [cardId] = tick() (card ids seen in server events)
+        offers = {},            -- [eventName] = { cards = {...}, at = tick(), event = name }
+        loggedOffer = {},
+        offerUsedAt = 0,
+        cardsSeenAt = nil,      -- since when the card screen is visible
+        uiScanAt = 0,
+        hooked = false,
+        warnedNoRaid = false,
+        -- chest phase
+        chestI = 1, chestStart = 0, cTp = false, cTries = 0, cAt = 0, clicks = 0, lastClick = 0, finishAt = 0,
+    }
 
-    R.offers = R.offers or {}        -- [eventName] = { cards = {...}, at = tick(), event = name }
-    R.loggedOffer = R.loggedOffer or {}
-    R.offerUsedAt = R.offerUsedAt or 0
+    local C = {
+        NO_ENEMY_WAIT = 8,      -- seconds without any enemy detected in workspace -> choose a card
+        NEXT_STAGE_WAIT = 5,    -- seconds to wait after Raid_ReadyNextStage before checking for the stage start
+        SPAWN_RADIUS = 10,      -- studs: the player counts as "standing on the SpawnLocation" inside this distance
+        SPAWN_WAIT_MAX = 8,     -- safety: no PlayEffect / intro / SpawnLocation seen this long after the wait -> look for enemies anyway
+        CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
+        CARD_UI_WAIT = 2,       -- the card screen must stay visible this long before a card is chosen
+        BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
+        BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
+        LOBBY_SLOT = 1,         -- Lobby_SetReady(true, LOBBY_SLOT)
+        VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
+        FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
+        INTRO_FALLBACK = 3,
+        BOSS_STAGE = 4,         -- boss stage = last stage
+        INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
+    }
+    local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
-    ------------------------------------------------ cards on screen
+    local CARDS = { "quickcast", "overload", "finisher", "elemental_fury", "killer_instinct", "second_wind", "no_respite", "grievous_wounds", "double_dose", "hold_the_line", "mend", "triage", "behind_the_shield", "giant_slayer" }
+    local CARD_KEY = {}
+    for _, id in ipairs(CARDS) do CARD_KEY[(id:gsub("_", ""))] = id end
+
+    local RAID_ORDER = { "marines", "fire_clan", "curse_city" }
+    local RAID_DISPLAY = { marines = "Marines", fire_clan = "Fire Clan", curse_city = "Curse City" }
+    local RAID_OPTIONS, RAID_ID_BY_DISPLAY = {}, {}
+    for _, id in ipairs(RAID_ORDER) do
+        table.insert(RAID_OPTIONS, RAID_DISPLAY[id])
+        RAID_ID_BY_DISPLAY[RAID_DISPLAY[id]] = id
+    end
+
+    State.RaidChoice = ""   -- marines / fire_clan / curse_city
+    State.RaidTier = 1      -- 1 - 3
+    State.AutoSolo = false
+    State.AutoRepeat = false
+
+    ------------------------------------------------ helpers
+    function R.norm(s)
+        return (tostring(s):lower():gsub("[^%w]", ""))
+    end
+
+    function R.notify(title, content, icon)
+        WindUI:Notify({ Title = title, Content = content, Duration = 3, Icon = icon or "info" })
+    end
+
+    function R.fire(name, ...)
+        local remote = waitNetworkRemote(name, 8) -- retries until the remote exists
+        if not remote then
+            warn("[Seoul Hub] Raid: remote not found: " .. name)
+            return false
+        end
+        local args = table.pack(...)
+        local ok, err = pcall(function()
+            if remote:IsA("RemoteFunction") then
+                remote:InvokeServer(table.unpack(args, 1, args.n))
+            else
+                remote:FireServer(table.unpack(args, 1, args.n))
+            end
+        end)
+        if not ok then warn("[Seoul Hub] Raid: " .. name .. " failed: " .. tostring(err)) end
+        return ok
+    end
+
+    function R.primary()
+        local maps = workspace:FindFirstChild("Maps")
+        return maps and maps:FindFirstChild("primary")
+    end
+
+    -- inside a raid = workspace.Maps.primary exists
+    function R.inRaid()
+        return R.primary() ~= nil
+    end
+
+    function R.introSeen()
+        return R.introAt > 0 and R.introAt >= R.readyAt
+    end
+
+    -- workspace.Maps.primary.SpawnLocation (where the player stands when a stage begins)
+    function R.spawnLocation()
+        local primary = R.primary()
+        if not primary then return nil end
+        local direct = primary:FindFirstChild("SpawnLocation", true)
+        if direct and direct:IsA("BasePart") then return direct end
+        for _, d in ipairs(primary:GetDescendants()) do
+            if d:IsA("SpawnLocation") then return d end
+        end
+        return nil
+    end
+
+    function R.atSpawn(root)
+        local sp = R.spawnLocation()
+        return sp ~= nil and (root.Position - sp.Position).Magnitude <= C.SPAWN_RADIUS
+    end
+
+    function R.cometSeen()
+        return R.cometAt > 0 and R.cometAt >= R.readyAt
+    end
+
+    function R.shown(d, pg)
+        local p = d.Parent
+        while p and p ~= pg do
+            if (p:IsA("GuiObject") and not p.Visible) or (p:IsA("LayerCollector") and not p.Enabled) then
+                return false
+            end
+            p = p.Parent
+        end
+        return true
+    end
+
+    ------------------------------------------------ PlayEffect
+    -- true when any argument (nested tables too) is the "EnemySpawnIntroAnimation" effect name
+    function R.hasIntro(value, depth)
+        if type(value) == "string" then
+            return value:lower():find("enemyspawnintro", 1, true) ~= nil
+        elseif type(value) == "table" and depth < 3 then
+            for k, v in pairs(value) do
+                if R.hasIntro(k, depth + 1) or R.hasIntro(v, depth + 1) then return true end
+            end
+        end
+        return false
+    end
+
+    -- called with the arguments of every PlayEffect: remembers the last effect + marks a stage intro
+    function R.onPlayEffect(args)
+        R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
+        R.lastEffectAt = tick()
+        if args[2] == "WallClose" then R.wallAt = tick() end
+        -- EnemySpawnComet(n, "EnemySpawnComet", nil, Vector3 <- where the enemies appear, 1.35, Color3)
+        if args[2] == "EnemySpawnComet" and typeof(args[4]) == "Vector3" then
+            R.cometPos = args[4]
+            R.cometAt = tick()
+        end
+        for i = 1, args.n do
+            if R.hasIntro(args[i], 0) then
+                R.introAt = tick()
+                return
+            end
+        end
+    end
+
+    ------------------------------------------------ cards
+    function R.scanCards(value, depth)
+        if type(value) == "string" then
+            local id = CARD_KEY[R.norm(value)]
+            if id then R.seenCards[id] = tick() end
+        elseif type(value) == "table" and depth < 4 then
+            for k, v in pairs(value) do
+                R.scanCards(k, depth + 1)
+                R.scanCards(v, depth + 1)
+            end
+        end
+    end
+
     -- every visible card (name text or frame named like the card id) that is inside a clickable button
     function R.uiCards()
         local out, seen = {}, {}
@@ -2099,7 +2269,7 @@ do
         return out
     end
 
-    -- keeps the old name working (returns just the ids)
+    -- ids of the cards on screen
     function R.offeredCards()
         local ids, seen = {}, {}
         for _, c in ipairs(R.uiCards()) do
@@ -2127,7 +2297,6 @@ do
         end)
     end
 
-    ------------------------------------------------ cards from the server events
     -- an event whose arguments contain 2 - 4 different card ids = the card offer
     function R.captureOffer(eventName, args)
         local ids, seen = {}, {}
@@ -2172,7 +2341,7 @@ do
         return best
     end
 
-    -- same hook as before + the offer capture
+    -- hooks every RemoteEvent once: chest ids, card ids / card offers, PlayEffect
     function R.hook()
         if R.hooked then return end
         R.hooked = true
@@ -2200,7 +2369,6 @@ do
         end)
     end
 
-    ------------------------------------------------ choose the card
     -- order: cards on screen -> cards from the offer event -> (last resort) random from the whole list
     function R.voteCard()
         local pool, src, byId = nil, nil, {}
@@ -2244,9 +2412,555 @@ do
         end
     end
 
-    ------------------------------------------------ vote as soon as the card screen shows
-    if not R.cardWrapped then
-        R.cardWrapped = true
+    ------------------------------------------------ ECS: live entity list + teams
+    -- every entity the game knows: { model, entity, team }
+    function R.ecsEntries()
+        local out = {}
+        if not (Mods.Ready or loadMods(1)) then return out end
+        pcall(function()
+            for entity, m in Mods.Query do
+                if typeof(m) == "Instance" and m:IsA("Model") then
+                    local team
+                    pcall(function() team = Mods.World:get(entity, Mods.Components.Team) end)
+                    table.insert(out, { model = m, entity = entity, team = team })
+                end
+            end
+        end)
+        return out
+    end
+
+    -- kept for R.snapshot (fallback baseline)
+    function R.ecsModels()
+        local out = {}
+        for _, e in ipairs(R.ecsEntries()) do table.insert(out, e.model) end
+        return out
+    end
+
+    local function primitiveTeam(t)
+        local k = type(t)
+        return k == "string" or k == "number" or k == "boolean"
+    end
+
+    -- Team of the local player (cached once found). nil = unknown -> the baseline logic is used.
+    function R.myTeam(entries)
+        if R.myTeamValue ~= nil then return R.myTeamValue end
+
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        for _, e in ipairs(entries) do
+            if e.team ~= nil and primitiveTeam(e.team)
+                and (e.model == char or e.model:IsDescendantOf(char) or char:IsDescendantOf(e.model)) then
+                R.myTeamValue = e.team
+                return e.team
+            end
+        end
+        return nil
+    end
+
+    -- everything that exists right now: whatever spawns AFTER the snapshot is an enemy of the new stage
+    function R.snapshot()
+        local set = snapshotEnemies() -- enemies root (+ one folder level)
+        for _, child in ipairs(workspace:GetChildren()) do
+            if child:IsA("Model") then set[child] = true end
+        end
+        for _, m in ipairs(R.ecsModels()) do set[m] = true end
+        return set
+    end
+
+    ------------------------------------------------ enemies
+    -- attack order (lower = first), the same order as Auto Boss:
+    --   0 coffins (Fire Clan)   1 marine_phone   2 marine_lieutenant   3 Snake Ninja (before the other enemies)
+    --   4 every other enemy     5 the other bosses (after the enemies)
+    function R.rankOf(name)
+        if isCoffinName(name) then return 0 end
+        local p = PRIORITY_ENEMIES[name]
+        if p then return p end
+        if isBossName(name) then return (name == SNAKE_NINJA) and 3 or 5 end
+        return 4
+    end
+
+    -- Rebuilt from scratch on EVERY call. Counts:
+    --   known names (map enemies / bosses / coffins / priority mobs)
+    --   + every ECS model whose Team differs from yours (wherever it spawns, whatever its name)
+    --   + fallback to the stage-start baseline when the team can not be read
+    -- Returns the sorted list (rank, then distance) and true if an enemy is alive but temporarily skipped.
+    function R.enemies(fromPos, now)
+        local rootInst = getEnemiesRoot()
+        local realFolder = rootInst ~= workspace
+        local found, seen = {}, {}
+        local anySkipped = false
+
+        local entries = R.ecsEntries()
+        local byModel = {}
+        for _, e in ipairs(entries) do byModel[e.model] = e end
+        local mine = R.myTeam(entries)
+
+        -- true = enemy, false = ally, nil = unknown
+        local function verdict(inst)
+            local e = byModel[inst]
+            if e and mine ~= nil and e.team ~= nil and primitiveTeam(e.team) then
+                return e.team ~= mine
+            end
+            return nil
+        end
+
+        local function consider(inst, fromEcs)
+            if not inst or seen[inst] or not inst:IsA("Model") then return end
+            if Players:GetPlayerFromCharacter(inst) then return end
+            if not isAlive(inst) then return end
+
+            local name = inst.Name
+            local known = KnownEnemyNames[name] or isBossName(name) or isCoffinName(name) or (PRIORITY_ENEMIES[name] ~= nil)
+            local v = verdict(inst)
+
+            if v == false then return end -- your own team (pets / champions)
+
+            if not known and v ~= true then
+                -- no team information: fall back to the stage-start baseline
+                if fromEcs then
+                    if R.baseline[inst] then return end
+                else
+                    if not realFolder and R.baseline[inst] then return end
+                    if not byModel[inst] and entityOfModel(inst) == nil then return end
+                end
+            end
+
+            seen[inst] = true
+
+            local s = R.skipped[inst]
+            if s and now - s < SKIP_TIME then
+                anySkipped = true
+                return
+            end
+
+            local ok, pivot = pcall(function() return inst:GetPivot() end)
+            if ok then
+                table.insert(found, {
+                    model = inst,
+                    name = name,
+                    rank = R.rankOf(name),
+                    dist = (pivot.Position - fromPos).Magnitude,
+                })
+            end
+        end
+
+        for _, child in ipairs(rootInst:GetChildren()) do
+            consider(child)
+            if child:IsA("Folder") then
+                for _, sub in ipairs(child:GetChildren()) do consider(sub) end
+            end
+        end
+        -- bosses / coffins / phone can spawn straight in workspace
+        for _, child in ipairs(workspace:GetChildren()) do
+            local n = child.Name
+            if isBossName(n) or isCoffinName(n) or PRIORITY_ENEMIES[n] then consider(child) end
+        end
+        -- Curse City: workspace.Maps.city.Enemies.VeilVessels
+        local veil = getVeilFolder()
+        if veil then
+            for _, child in ipairs(veil:GetChildren()) do consider(child) end
+        end
+        -- every enemy the game itself knows about
+        for _, e in ipairs(entries) do consider(e.model, true) end
+
+        table.sort(found, function(a, b)
+            if a.rank ~= b.rank then return a.rank < b.rank end
+            return a.dist < b.dist
+        end)
+        return found, anySkipped
+    end
+
+    -- teleport to the best target and attack it like Auto Farm. true = there is still something to fight.
+    -- The list is re-read on every call: the target is dropped as soon as it dies, stops being an enemy,
+    -- or a higher priority enemy (coffin, phone, lieutenant) shows up.
+    function R.fightStep(root, now)
+        local list, anySkipped = R.enemies(root.Position, now)
+
+        local inList = {}
+        for _, e in ipairs(list) do inList[e.model] = true end
+
+        for _, e in ipairs(list) do
+            if isBossName(e.name) then
+                R.bossSeen = true
+                if not R.isBoss then
+                    R.isBoss = true -- a boss was detected: this is the Boss Stage (stage 4 / last stage)
+                    R.notify("Auto Solo Raid", "Boss stage (stage " .. R.stageNo .. ")", "info")
+                end
+                break
+            end
+        end
+
+        local cur = R.target
+        if cur then
+            local best = list[1]
+            local better = best ~= nil and best.rank < cur.rank
+
+            if isAlive(cur.model) and inList[cur.model] and not better then
+                if now - cur.start <= cur.timeout then
+                    if now - cur.lastAttack >= REENGAGE_INTERVAL then
+                        cur.lastAttack = now
+                        attackEnemy(cur.model)
+                    end
+                    return true
+                end
+                R.skipped[cur.model] = now -- timed out: leave it for a while
+                R.target = nil
+                State.Fight = nil
+                return true
+            end
+
+            -- dead / no longer an enemy / replaced. State.Fight is kept so late AwardDrops can still be claimed.
+            R.target = nil
+        end
+
+        local t = list[1]
+        if not t then return anySkipped end
+
+        local teleported = false
+        if t.dist > TELEPORT_MIN_DIST then
+            teleported = true
+            root.CFrame = t.model:GetPivot() + Vector3.new(0, 3, 0)
+            task.wait(TELEPORT_SLEEP)
+            if not isAlive(t.model) then return true end
+        end
+
+        -- isBoss = true: AwardDrops are claimed right away
+        State.Fight = {
+            model = t.model, name = t.name, start = tick(), killed = false, killAt = 0,
+            lastDropAt = 0, dropsSinceKill = false, pending = nil, isBoss = true,
+        }
+        if teleported then task.wait(ENGAGE_SLEEP) end
+
+        if engageWithRetry(t.model, ENGAGE_RETRY_TIME) then
+            R.target = {
+                model = t.model, start = tick(), lastAttack = tick(), rank = t.rank,
+                timeout = isBossName(t.name) and C.BOSS_FIGHT or ENGAGE_TIMEOUT,
+            }
+        else
+            R.skipped[t.model] = tick()
+            State.Fight = nil
+            warn("[Seoul Hub] Raid: could not engage " .. t.name .. ", skipping it for a while")
+        end
+        return true
+    end
+
+    ------------------------------------------------ stage state
+    -- internal only (no UI): "Stage 2 | fighting"
+    function R.setStatus(text)
+        local label = R.isBoss and ("Boss Stage (" .. R.stageNo .. ")") or ("Stage " .. R.stageNo)
+        R.statusText = label .. " | " .. text
+    end
+
+    -- the new stage began: forget everything about the previous stage
+    function R.resetStageState()
+        R.stageClear = false
+        R.isBoss = false
+        R.bossSeen = false
+        R.sawEnemies = false
+        R.noEnemiesAt = nil
+        R.warnedNone = false
+        R.warnedIntro = false
+        R.target = nil
+        State.Fight = nil
+        R.wallAt = 0
+        table.clear(R.skipped)
+    end
+
+    ------------------------------------------------ raid flow
+    function R.begin()
+        R.stageNo = 1
+        R.stageClear = false
+        R.isBoss = false
+        R.stage = "waitSpawn"
+        R.stageAt = tick()
+        R.readyAt = R.stageAt - C.INTRO_LOOKBACK -- a comet that played just before the hub started still counts
+        R.bossSeen, R.sawEnemies = false, false
+        R.fightAt = 0
+        R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
+        R.noEnemiesAt = nil
+        R.target = nil
+        R.voteCount = 0
+        R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
+        R.finishAt = 0
+        R.baseline = R.snapshot()
+        R.setStatus("waiting for the stage start")
+    end
+
+    -- Entry Raid (once): choose the raid + tier, then ready up
+    function R.enter()
+        if State.RaidChoice == "" then
+            if not R.warnedNoRaid then
+                R.warnedNoRaid = true
+                R.notify("Auto Solo Raid", "Select a raid first.", "ban")
+            end
+            R.entered = false -- try again once a raid is selected
+            return
+        end
+        R.warnedNoRaid = false
+        queueReload() -- the hub reloads itself in the raid place
+        R.fire("Lobby_SetChosenChallenge", State.RaidChoice, State.RaidTier)
+        task.wait(1)
+        R.fire("Lobby_SetReady", true, C.LOBBY_SLOT)
+    end
+
+    -- choose a card, wait CARD_WAIT, Raid_ReadyNextStage, wait NEXT_STAGE_WAIT, then look for the enemies again
+    function R.nextStage()
+        R.voteCard()
+        R.stageClear = true
+        R.setStatus("cleared, card chosen")
+
+        task.wait(C.CARD_WAIT)
+
+        R.target = nil
+        State.Fight = nil
+        R.baseline = R.snapshot()
+        R.fire("Raid_ReadyNextStage")
+        R.readyAt = tick()
+
+        R.stageNo += 1 -- stage 1 -> 2 -> 3 ... (TeleportTransition_Begin corrects it with the real number)
+        R.setStatus("next stage, waiting " .. C.NEXT_STAGE_WAIT .. "s")
+
+        task.wait(C.NEXT_STAGE_WAIT)
+
+        R.resetStageState()
+        R.stage = "waitSpawn"
+        R.stageAt = tick()
+    end
+
+    -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave: go to the
+    -- spawn comet position (where the enemies appear) as soon as a wave spawns.
+    function R.goComet(root, now)
+        if not (R.cometPos and root and R.cometAt) then return false end
+        if now - R.cometAt > 30 then return false end
+        if R.cometAt < R.readyAt then return false end -- comet of an older stage
+        if now - (R.cometGoAt or 0) < 3 then return false end
+        if (root.Position - R.cometPos).Magnitude <= 25 then return false end
+        R.cometGoAt = now
+        pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
+        return true
+    end
+
+    function R.sendRetry()
+        R.lastVote = tick()
+        R.voteCount += 1
+        task.spawn(function() R.fire("MatchResults_SetVote", "retry", C.VOTE_SLOT) end)
+    end
+
+    function R.finish(failed)
+        R.stage = "completed"
+        R.stageAt = tick()
+        R.target = nil
+        State.Fight = nil
+        R.notify("Auto Solo Raid", failed and "Raid ended without a clear result." or "Raid complete!", "check")
+        if State.AutoRepeat then R.sendRetry() end
+    end
+
+    function R.chestByName(name)
+        local primary = R.primary()
+        return primary and primary:FindFirstChild(name, true)
+    end
+
+    function R.startFighting(now)
+        R.setStatus("fighting")
+        R.stage = "fighting"
+        R.fightAt = now
+        R.noEnemiesAt = nil
+        R.sawEnemies = false
+        R.bossSeen = false
+        R.warnedNone = false
+    end
+
+    function R.step()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local now = tick()
+
+        ---------------------------------------- not in the raid yet
+        -- workspace.Maps has primary only inside a raid
+        if R.stage == "idle" then
+            if R.inRaid() then
+                R.begin() -- in the raid: nothing to enter
+            else
+                if not R.entered then
+                    R.entered = true -- Entry Raid only once
+                    R.enter()
+                end
+                return
+            end
+        elseif not R.inRaid() then
+            -- the raid is gone (teleported out): start over from "not in a raid"
+            R.outAt = R.outAt or now
+            if now - R.outAt > 10 then
+                R.stage = "idle"
+                R.outAt = nil
+                R.target = nil
+                State.Fight = nil
+            end
+            return
+        else
+            R.outAt = nil
+        end
+        if not root then return end
+
+        -- the game is moving everyone to the next stage (TeleportTransition_Begin .. _Arrive): do nothing
+        if R.inTransition then
+            if now - R.transitionAt < 20 then return end
+            R.inTransition = false -- Arrive was missed
+        end
+
+        ---------------------------------------- stage start detection (checked in waitSpawn AND while fighting)
+        if R.stage == "waitSpawn" or R.stage == "fighting" then
+            if R.victory then R.stage = "chest"; R.chestStart = now; R.target = nil; return end
+            if R.defeat then R.finish(true) return end
+
+            local reason
+            local ev = math.max(R.introAt, R.cometAt)
+            if ev > R.handledAt and ev >= R.readyAt then
+                R.handledAt = ev
+                reason = (R.introAt >= R.cometAt) and "spawn intro animation" or "PlayEffect"
+            end
+
+            local atSpawn = R.atSpawn(root)
+            if atSpawn and not R.wasAtSpawn then
+                reason = reason or "standing on the SpawnLocation" -- just arrived on the SpawnLocation
+            end
+            R.wasAtSpawn = atSpawn
+
+            if not reason and R.stage == "waitSpawn" then
+                -- realtime: any living enemy = the stage started, no need to wait for an event
+                local live = R.enemies(root.Position, now)
+                if #live > 0 then
+                    reason = "enemy detected"
+                elseif atSpawn then
+                    reason = "standing on the SpawnLocation"
+                elseif now - R.stageAt >= C.SPAWN_WAIT_MAX then
+                    reason = "timeout"
+                end
+            end
+
+            if reason then
+                R.resetStageState() -- forget target, fight, skipped enemies, enemy timers
+                R.setStatus("stage start (" .. reason .. ")")
+                R.goComet(root, now)
+                R.startFighting(now) -- find enemies in workspace -> teleport -> attack
+            end
+        end
+
+        ---------------------------------------- fighting: find target and attack
+        if R.stage == "fighting" then
+            if R.victory then
+                R.stage = "chest"
+                R.chestStart = now
+                R.target = nil
+                return
+            end
+            if R.defeat then R.finish(true) return end
+
+            local busy = R.fightStep(root, now)
+            if not busy then R.goComet(root, now) end
+            local bossStage = R.bossSeen or R.isBoss -- a boss was detected: this is the boss stage
+
+            if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
+                R.warnedNone = true
+                R.notify("Auto Solo Raid", "Waiting for enemies...", "info")
+            end
+
+            if busy then
+                R.sawEnemies = true
+                R.noEnemiesAt = nil
+                if bossStage and now - R.fightAt > C.BOSS_STAGE_TIMEOUT then R.finish(true) end
+            elseif not R.noEnemiesAt then
+                R.noEnemiesAt = now
+            elseif now - R.noEnemiesAt >= C.NO_ENEMY_WAIT then
+                if bossStage then
+                    -- boss stage: no card, no next stage, only the "victory" banner ends it
+                    -- (the chests already being there means the banner was missed)
+                    if R.chestByName(CHEST_NAMES[1]) or R.chestByName(CHEST_NAMES[2]) then
+                        R.stage = "chest"
+                        R.chestStart = now
+                    end
+                else
+                    R.nextStage() -- 8 s without enemies in workspace: choose a card + next stage
+                end
+            end
+            return
+        end
+
+        ---------------------------------------- chests: World1Chest, World1ChestRare
+        if R.stage == "chest" then
+            local name = CHEST_NAMES[R.chestI]
+
+            if not name then
+                -- every chest handled: MatchResults_Open = Raid Complete
+                if R.finishAt == 0 then R.finishAt = now end
+                if R.openedEvent then
+                    R.finish(false)
+                elseif now - R.finishAt > C.FINISH_WAIT then
+                    R.finish(true)
+                end
+                return
+            end
+
+            local chest = R.chestByName(name)
+            if not chest then
+                -- not spawned (yet): give it CHEST_GRACE seconds, then try the next one
+                if now - R.chestStart >= CHEST_GRACE then
+                    R.chestI += 1
+                    R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
+                end
+                return
+            end
+
+            if not R.cTp then
+                R.cTp = true
+                pcall(function() root.CFrame = chest:GetPivot() + Vector3.new(0, 3, 0) end)
+                R.cAt = 0
+            end
+
+            if R.rewardShown then
+                -- reward popup: tap / click anywhere
+                if now - R.lastClick >= CLICK_INTERVAL then
+                    R.lastClick = now
+                    R.clicks += 1
+                    clickAnywhere()
+                end
+                if R.clicks >= CLICK_MAX or R.openedEvent then
+                    R.rewardShown = false
+                    R.chestI += 1
+                    R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
+                end
+                return
+            end
+
+            if now - R.cAt < OPEN_RETRY then return end
+            if R.cTries >= OPEN_MAX_TRIES then
+                R.chestI += 1 -- this chest did not open, try the next one
+                R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
+                return
+            end
+            R.cTries += 1
+            R.cAt = now
+            openChest(chest, R.cTries)
+            return
+        end
+
+        ---------------------------------------- completed: Auto Repeat votes "retry" a few times
+        if R.stage == "completed" then
+            if State.AutoRepeat and R.voteCount < 4 and now - R.lastVote >= 4 then
+                R.sendRetry()
+            end
+
+            -- a new run (Auto Retry) starts with a stage intro: start over at stage 1
+            if State.AutoRepeat and R.introAt > R.stageAt and now - R.stageAt >= 3 then
+                R.begin()
+            end
+            return
+        end
+    end
+
+    -- Vote as soon as the card screen has been visible for CARD_UI_WAIT seconds
+    -- (also covers "8 s without enemies" when the enemy list is wrong / enemies linger)
+    do
         local origStep = R.step
 
         R.step = function()
@@ -2254,7 +2968,7 @@ do
                 and (R.stage == "waitSpawn" or R.stage == "fighting") then
                 local now = tick()
 
-                if now - (R.uiScanAt or 0) >= 0.5 then
+                if now - R.uiScanAt >= 0.5 then
                     R.uiScanAt = now
                     if #R.uiCards() >= 2 then
                         R.cardsSeenAt = R.cardsSeenAt or now
@@ -2263,7 +2977,7 @@ do
                     end
                 end
 
-                if R.cardsSeenAt and now - R.cardsSeenAt >= CARD_UI_WAIT then
+                if R.cardsSeenAt and now - R.cardsSeenAt >= C.CARD_UI_WAIT then
                     R.cardsSeenAt = nil
                     R.uiScanAt = now + 3 -- the card screen needs a moment to go away
                     R.nextStage()        -- vote a card -> wait -> Raid_ReadyNextStage -> next stage
@@ -2275,7 +2989,151 @@ do
         end
     end
 
-    ------------------------------------------------ debug button
+    ------------------------------------------------ events
+    -- PlayEffect(888, "EnemySpawnIntroAnimation", nil, {id = ..., __entityModel = true}, Animations.movement.<mob>.spawnIn)
+    connectNetworkEvent("PlayEffect", function(...)
+        R.onPlayEffect(table.pack(...))
+    end)
+
+    -- TeleportTransition_Begin(id, {gamemodeId = "raid", activityId = "curse_city/1/2"}) .. TeleportTransition_Arrive(false)
+    connectNetworkEvent("TeleportTransition_Begin", function(id, info)
+        if type(info) == "table" and info.gamemodeId and info.gamemodeId ~= "raid" then return end
+        R.inTransition = true
+        R.transitionAt = tick()
+
+        -- activityId = "<raid>/<tier>/<stage>": the stage we are moving to ("curse_city/1/2" = stage 2)
+        local act = type(info) == "table" and tostring(info.activityId or "") or ""
+        local parts = {}
+        for part in act:gmatch("[^/]+") do table.insert(parts, part) end
+        local n = parts[3] and tonumber(parts[3])
+        if n and n >= 1 then
+            R.stageNo = n
+            R.setStatus(R.stage == "waitSpawn" and "waiting for the spawn" or "moving to the next stage")
+        end
+    end)
+    connectNetworkEvent("TeleportTransition_Arrive", function()
+        R.inTransition = false
+    end)
+
+    -- MatchResults_OutcomeBanner("victory", nil)
+    connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
+        if not State.AutoSolo then return end
+        local o = tostring(outcome):lower()
+        if o == "victory" then
+            R.victory = true
+        elseif o:find("defeat") or o:find("lose") or o:find("fail") then
+            R.defeat = true
+        end
+    end)
+
+    -- ResourcesGet_Show({items}, {popupId = "chest:<uuid>"}): the chest was opened
+    connectNetworkEvent("ResourcesGet_Show", function(items, info)
+        if not State.AutoSolo then return end
+        local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
+        if R.stage == "chest" and popupId:find("^chest:") then
+            R.rewardShown = true
+            R.clicks = 0
+            R.lastClick = 0
+        end
+    end)
+
+    -- MatchResults_Open(nil): Raid Complete (also drives Auto Repeat when Auto Solo Raid is off)
+    connectNetworkEvent("MatchResults_Open", function()
+        R.openedEvent = true
+        if State.AutoRepeat and not State.AutoSolo and tick() - R.lastVote > 4 then
+            task.delay(1, function()
+                if State.Running and State.AutoRepeat then R.sendRetry() end
+            end)
+        end
+    end)
+
+    ------------------------------------------------ UI
+    local RaidTab = MainSection:Tab({ Title = "Raid", Icon = "sword", Locked = false })
+
+    RaidTab:Section({ Title = "Lobby", Box = false, Opened = true })
+
+    local RaidDropdown
+    RaidDropdown = RaidTab:Dropdown({
+        Title = "Select Raid",
+        Flag = "RaidChoiceDropdown",
+        Desc = "Selected: None",
+        Values = RAID_OPTIONS,
+        Value = "",
+        Multi = false,
+        Callback = function(option)
+            local display = normalizeList(option)[1]
+            State.RaidChoice = display and RAID_ID_BY_DISPLAY[display] or ""
+            pcall(function()
+                if RaidDropdown and RaidDropdown.SetDesc then
+                    RaidDropdown:SetDesc("Selected: " .. (display or "None"))
+                end
+            end)
+        end
+    })
+
+    RaidTab:Slider({
+        Title = "Select Tier",
+        Flag = "RaidTierSlider",
+        Desc = "Raid tier (1 - 3).",
+        Step = 1,
+        Value = { Min = 1, Max = 3, Default = 1 },
+        Callback = function(value)
+            local n = tonumber(value)
+            if n then State.RaidTier = math.clamp(math.floor(n), 1, 3) end
+        end
+    })
+
+    RaidTab:Button({
+        Title = "Create Lobby",
+        Locked = false,
+        Callback = function()
+            if State.RaidChoice == "" then
+                R.notify("Create Lobby", "Select a raid first.", "ban")
+                return
+            end
+            task.spawn(function()
+                if R.fire("Lobby_SetChosenChallenge", State.RaidChoice, State.RaidTier) then
+                    R.notify("Create Lobby", RAID_DISPLAY[State.RaidChoice] .. " - tier " .. State.RaidTier, "check")
+                end
+            end)
+        end
+    })
+
+    RaidTab:Section({ Title = "Auto", Box = false, Opened = true })
+
+    RaidTab:Toggle({
+        Title = "Auto Solo Raid",
+        Flag = "AutoSoloRaidToggle",
+        Icon = "circle-check-big",
+        Type = "Checkbox",
+        Value = false,
+        Callback = function(state)
+            State.AutoSolo = state
+            R.stage = "idle"
+            R.entered = false
+            R.target = nil
+            R.warnedNoRaid = false
+            State.Fight = nil
+            if state then
+                R.hook()
+                if State.AutoFarm or State.AutoBoss then
+                    R.notify("Auto Solo Raid", "Turn off Auto Farm / Auto Boss while the raid runs.", "info")
+                end
+            end
+        end
+    })
+
+    RaidTab:Toggle({
+        Title = "Auto Retry",
+        Flag = "AutoRepeatRaidToggle",
+        Icon = "circle-check-big",
+        Type = "Checkbox",
+        Value = false,
+        Callback = function(state)
+            State.AutoRepeat = state
+        end
+    })
+
     RaidTab:Button({
         Title = "Dump Cards (F9)",
         Desc = "Prints the card screen and card events. Use it when the cards are on screen.",
@@ -2316,17 +3174,18 @@ do
             R.notify("Dump Cards", #ui .. " card(s) on screen, details in F9.", "info")
         end
     })
-end
 
-task.spawn(function()
-    while State.Running do
-        task.wait(0.2) -- was 0.5
-        if State.AutoSolo then
-            local ok, err = pcall(R.step)
-            if not ok then warn("[Seoul Hub] Raid error: " .. tostring(err)) end
+    ------------------------------------------------ loop (0.2 s)
+    task.spawn(function()
+        while State.Running do
+            task.wait(0.2)
+            if State.AutoSolo then
+                local ok, err = pcall(R.step)
+                if not ok then warn("[Seoul Hub] Raid error: " .. tostring(err)) end
+            end
         end
-    end
-end)
+    end)
+end
 
 ----------------------------------------------------------------
 -- Summon tab
