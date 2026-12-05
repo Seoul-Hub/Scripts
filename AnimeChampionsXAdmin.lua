@@ -2056,6 +2056,13 @@ do
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
         bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
+        stageNo = 1,            -- which stage we are in (1, 2, 3, boss stage = 4 / last)
+        stageClear = false,     -- true after the card was chosen: the stage is cleared, the next one is loading
+        isBoss = false,         -- a boss was detected in this stage = Boss Stage
+        statusEl = nil,         -- UI paragraph
+        wallAt = 0,             -- last PlayEffect "WallClose" (the gate closed after a wave: more waves follow)
+        inTransition = false,   -- TeleportTransition_Begin .. _Arrive (the game moves everyone to the next stage)
+        transitionAt = 0,
         introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
         introFrom = 0,          -- an intro only counts for the current stage when it fired after this time
         outAt = nil,            -- since when workspace.Maps.primary is gone
@@ -2084,6 +2091,7 @@ do
         VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
         FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
         INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (intro event missed / hub loaded mid-stage)
+        BOSS_STAGE = 4,         -- boss stage = last stage
         INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
@@ -2189,6 +2197,12 @@ do
     function R.onPlayEffect(args)
         R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
         R.lastEffectAt = tick()
+        if args[2] == "WallClose" then R.wallAt = tick() end
+        -- EnemySpawnComet(n, "EnemySpawnComet", nil, Vector3 <- where the enemies appear, 1.35, Color3)
+        if args[2] == "EnemySpawnComet" and typeof(args[4]) == "Vector3" then
+            R.cometPos = args[4]
+            R.cometAt = tick()
+        end
         for i = 1, args.n do
             if R.hasIntro(args[i], 0) then
                 R.introAt = tick()
@@ -2373,6 +2387,11 @@ do
         for _, e in ipairs(list) do
             if isBossName(e.name) then
                 R.bossSeen = true
+                if not R.isBoss then
+                    R.isBoss = true -- a boss was detected: this is the Boss Stage (stage 4 / last stage)
+                    R.setStatus("fighting " .. e.name)
+                    R.notify("Auto Solo Raid", "Boss stage (stage " .. R.stageNo .. ")", "info")
+                end
                 break
             end
         end
@@ -2428,8 +2447,36 @@ do
         return true
     end
 
+    ------------------------------------------------ stage state
+    -- "Stage 2 | fighting" in the Raid tab
+    function R.setStatus(text)
+        local label = R.isBoss and ("Boss Stage (" .. R.stageNo .. ")") or ("Stage " .. R.stageNo)
+        R.statusText = label .. " | " .. text
+        pcall(function()
+            if R.statusEl and R.statusEl.SetDesc then R.statusEl:SetDesc(R.statusText) end
+        end)
+    end
+
+    -- the new stage began (spawn intro seen): forget everything about the previous stage
+    function R.resetStageState()
+        R.stageClear = false
+        R.isBoss = false
+        R.bossSeen = false
+        R.sawEnemies = false
+        R.noEnemiesAt = nil
+        R.warnedNone = false
+        R.warnedIntro = false
+        R.target = nil
+        State.Fight = nil
+        R.wallAt = 0
+        table.clear(R.skipped)
+    end
+
     ------------------------------------------------ raid flow
     function R.begin()
+        R.stageNo = 1
+        R.stageClear = false
+        R.isBoss = false
         R.stage = "waitSpawn"
         R.stageAt = tick()
         R.warnedIntro = false
@@ -2443,6 +2490,7 @@ do
         R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
         R.finishAt = 0
         R.baseline =  R.snapshot()
+        R.setStatus("waiting for the spawn")
     end
 
     -- Entry Raid (once): choose the raid + tier, then ready up
@@ -2467,17 +2515,54 @@ do
     function R.nextStage()
         R.introFrom = tick() -- only an intro AFTER the clear starts the next stage (it can already play while the card is chosen)
         R.voteCard()
-        task.wait(C.CARD_WAIT)
+        R.stageClear = true -- Stage Clear = true (card chosen)
+        R.setStatus("cleared, card chosen")
+
+        task.wait(C.CARD_WAIT) -- sleep 5 s
+
         R.target = nil
         State.Fight = nil
         R.stageAt = tick()
         R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
-        R.stage = "waitSpawn"
+
+        R.stageNo += 1 -- stage 1 -> 2 -> 3 ... (TeleportTransition_Begin corrects it with the real number)
+        R.isBoss = false
+        R.stage = "waitSpawn" -- now wait for PlayEffect "EnemySpawnIntroAnimation"
         R.noEnemiesAt = nil
         R.sawEnemies = false
         R.bossSeen = false
         R.warnedIntro = false
+        R.setStatus("waiting for the spawn")
+    end
+
+    -- A stage has several waves (log: spawn -> kill -> WallClose -> next spawn ~9 s later, 3 waves per stage).
+    -- The gate closing (PlayEffect "WallClose") after the kills means: wave cleared, the stage goes on.
+    -- Only the LAST wave has no WallClose: that one ends the stage (card + Raid_ReadyNextStage).
+    function R.nextWave(now)
+        R.target = nil
+        State.Fight = nil
+        R.stage = "waitSpawn"
+        R.stageAt = now
+        R.introFrom = R.wallAt -- the next wave's spawn intro comes after the gate closed
+        R.noEnemiesAt = nil
+        R.sawEnemies = false
+        R.bossSeen = false
+        R.warnedIntro = false
+        R.setStatus("wave cleared, waiting for the next wave")
+    end
+
+    -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave, and the enemies
+    -- cannot be targeted for 5 - 14 s after they spawn. Do not wait there: go to the spawn comet position
+    -- (where the enemies appear) as soon as a wave spawns; Auto Raid then engages them from there.
+    function R.goComet(root, now)
+        if not (R.cometPos and root and R.cometAt) then return false end
+        if now - R.cometAt > 30 then return false end
+        if now - (R.cometGoAt or 0) < 3 then return false end
+        if (root.Position - R.cometPos).Magnitude <= 25 then return false end
+        R.cometGoAt = now
+        pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
+        return true
     end
 
     function R.sendRetry()
@@ -2501,6 +2586,7 @@ do
     end
 
     function R.startFighting(now)
+        R.setStatus("fighting")
         R.stage = "fighting"
         R.fightAt = now
         R.noEnemiesAt = nil
@@ -2541,14 +2627,23 @@ do
         end
         if not root then return end
 
+        -- the game is moving everyone to the next stage (TeleportTransition_Begin .. _Arrive): do nothing
+        if R.inTransition then
+            if now - R.transitionAt < 20 then return end
+            R.inTransition = false -- Arrive was missed
+        end
+
         ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation" (stage start)
         if R.stage == "waitSpawn" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
             if R.defeat then R.finish(true) return end
 
             if R.introSeen() then
+                if R.stageClear then R.resetStageState() end -- the next stage began: reset the state, then find a target and attack
+                R.goComet(root, now) -- leave the SpawnLocation: stand where the enemies spawn
                 R.startFighting(now) -- the stage intro played: find the enemies and attack
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
+                if R.stageClear then R.resetStageState() end
                 R.startFighting(now) -- intro event missed / the hub loaded in the middle of a stage: enemies are here
             else
                 if not R.warnedIntro and now - R.stageAt >= 15 then
@@ -2574,7 +2669,8 @@ do
             if R.defeat then R.finish(true) return end
 
             local busy = R.fightStep(root, now)
-            local bossStage = R.bossSeen -- a boss was detected: this is the boss stage (stage 4)
+            if not busy then R.goComet(root, now) end -- no enemy found yet (still spawning): wait at the spawn point, not at the SpawnLocation
+            local bossStage = R.bossSeen or R.isBoss -- a boss was detected: this is the boss stage (stage 4 / last stage)
 
             if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
                 R.warnedNone = true
@@ -2596,7 +2692,11 @@ do
                         R.chestStart = now
                     end
                 elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
-                    R.nextStage() -- no boss was detected: stage 1 - 3 cleared
+                    if R.wallAt > 0 and R.wallAt >= R.fightAt then
+                        R.nextWave(now) -- the gate closed: wave cleared, wait for the next wave to spawn
+                    else
+                        R.nextStage() -- last wave (no gate): stage cleared -> card + next stage
+                    end
                 end
             end
             return
@@ -2680,6 +2780,26 @@ do
     -- Fires when the enemies of a stage spawn (also the boss, e.g. curse_king): waitSpawn -> fighting.
     connectNetworkEvent("PlayEffect", function(...)
         R.onPlayEffect(table.pack(...))
+    end)
+
+    -- TeleportTransition_Begin(id, {gamemodeId = "raid", activityId = "curse_city/1/2"}) .. TeleportTransition_Arrive(false)
+    connectNetworkEvent("TeleportTransition_Begin", function(id, info)
+        if type(info) == "table" and info.gamemodeId and info.gamemodeId ~= "raid" then return end
+        R.inTransition = true
+        R.transitionAt = tick()
+
+        -- activityId = "<raid>/<tier>/<stage>": the stage we are moving to ("curse_city/1/2" = stage 2)
+        local act = type(info) == "table" and tostring(info.activityId or "") or ""
+        local parts = {}
+        for part in act:gmatch("[^/]+") do table.insert(parts, part) end
+        local n = parts[3] and tonumber(parts[3])
+        if n and n >= 1 then
+            R.stageNo = n
+            R.setStatus(R.stage == "waitSpawn" and "waiting for the spawn" or "moving to the next stage")
+        end
+    end)
+    connectNetworkEvent("TeleportTransition_Arrive", function()
+        R.inTransition = false
     end)
 
     -- MatchResults_OutcomeBanner("victory", nil)
@@ -2767,6 +2887,11 @@ do
     })
 
     RaidTab:Section({ Title = "Auto", Box = false, Opened = true })
+
+    R.statusEl = RaidTab:Paragraph({
+        Title = "Raid Status",
+        Desc = "Stage 1 | idle",
+    })
 
     RaidTab:Toggle({
         Title = "Auto Solo Raid",
