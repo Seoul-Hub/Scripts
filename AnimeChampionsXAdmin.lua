@@ -293,7 +293,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v3.0",
+    Title = "v3.1",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -2056,8 +2056,9 @@ do
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
         bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
-        leftSpawn = false,      -- after the raid: the player left the spawn (Auto Repeat detection)
-        outAt = nil,            -- since when workspace.Maps.primary.SpawnLocation is gone
+        introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
+        introFrom = 0,          -- an intro only counts for the current stage when it fired after this time
+        outAt = nil,            -- since when workspace.Maps.primary is gone
         sawEnemies = false,     -- an enemy was seen in the current stage
         fightAt = 0,            -- when the current stage started fighting
         noEnemiesAt = nil,
@@ -2079,11 +2080,11 @@ do
         CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
         BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
         BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
-        SPAWN_RADIUS = 40,      -- studs: closer than this to primary.SpawnLocation = "standing in the spawn"
         LOBBY_SLOT = 1,         -- Lobby_SetReady(true, LOBBY_SLOT)
         VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
         FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
-        INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (hub loaded mid-stage)
+        INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (intro event missed / hub loaded mid-stage)
+        INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
@@ -2136,20 +2137,16 @@ do
         return maps and maps:FindFirstChild("primary")
     end
 
-    -- inside a raid = workspace.Maps.primary AND workspace.Maps.primary.SpawnLocation exist
-    -- (outside, workspace.Maps only has alien / ant / champion_city / city / ninja / pirate)
+    -- inside a raid = workspace.Maps.primary exists
+    -- (outside, workspace.Maps only has alien / ant / champion_city / city / ninja / pirate;
+    --  primary.SpawnLocation is no longer used: stages are detected with PlayEffect "EnemySpawnIntroAnimation")
     function R.inRaid()
-        local primary = R.primary()
-        return primary ~= nil and primary:FindFirstChild("SpawnLocation") ~= nil
+        return R.primary() ~= nil
     end
 
-    -- standing in workspace.Maps.primary.SpawnLocation
-    function R.standing(root)
-        local primary = R.primary()
-        local spawn = primary and primary:FindFirstChild("SpawnLocation")
-        local pos = spawn and getInstancePos(spawn)
-        if not (pos and root) then return false end
-        return (pos - root.Position).Magnitude <= C.SPAWN_RADIUS
+    -- a stage intro fired for the current stage (after R.introFrom)
+    function R.introSeen()
+        return R.introAt > 0 and R.introAt >= R.introFrom
     end
 
     function R.shown(d, pg)
@@ -2410,8 +2407,8 @@ do
     function R.begin()
         R.stage = "waitSpawn"
         R.stageAt = tick()
+        R.introFrom = R.stageAt - C.INTRO_LOOKBACK -- the first intro may have played just before the hub started
         R.bossSeen, R.sawEnemies = false, false
-        R.leftSpawn = false
         R.fightAt = 0
         R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
         R.noEnemiesAt = nil
@@ -2440,13 +2437,14 @@ do
     end
 
     -- stage cleared and no boss was seen (stage 1 - 3): choose one of the two cards, wait 5 s,
-    -- Raid_ReadyNextStage, then wait until the player stands in primary.SpawnLocation again
+    -- Raid_ReadyNextStage, then wait for PlayEffect "EnemySpawnIntroAnimation" (= the next stage started)
     function R.nextStage()
         R.voteCard()
         task.wait(C.CARD_WAIT)
         R.target = nil
         State.Fight = nil
         R.stageAt = tick()
+        R.introFrom = R.stageAt -- only an intro AFTER this point starts the next stage
         R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
         R.stage = "waitSpawn"
@@ -2490,7 +2488,7 @@ do
         local now = tick()
 
         ---------------------------------------- not in the raid yet
-        -- workspace.Maps has primary + primary.SpawnLocation only inside a raid
+        -- workspace.Maps has primary only inside a raid
         if R.stage == "idle" then
             if R.inRaid() then
                 R.begin() -- in the raid: nothing to enter
@@ -2516,15 +2514,15 @@ do
         end
         if not root then return end
 
-        ---------------------------------------- wait until the player stands in primary.SpawnLocation
+        ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation" (stage start)
         if R.stage == "waitSpawn" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
             if R.defeat then R.finish(true) return end
 
-            if R.standing(root) then
-                R.startFighting(now) -- standing in the spawn: find target and attack
+            if R.introSeen() then
+                R.startFighting(now) -- the stage intro played: find the enemies and attack
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
-                R.startFighting(now) -- the hub loaded in the middle of a stage: enemies are here
+                R.startFighting(now) -- intro event missed / the hub loaded in the middle of a stage: enemies are here
             else
                 return
             end
@@ -2633,10 +2631,8 @@ do
                 R.sendRetry()
             end
 
-            -- a new run (Auto Repeat) puts the player back in primary.SpawnLocation: start over at stage 1
-            if not R.standing(root) then
-                R.leftSpawn = true
-            elseif State.AutoRepeat and now - R.stageAt >= 10 and (R.leftSpawn or now - R.stageAt >= 25) then
+            -- a new run (Auto Retry) starts with a stage intro: start over at stage 1
+            if State.AutoRepeat and R.introAt > R.stageAt and now - R.stageAt >= 3 then
                 R.begin()
                 R.startFighting(now)
             end
@@ -2644,7 +2640,15 @@ do
         end
     end
 
-    ------------------------------------------------ events (no PlayEffect: stages are detected by standing in the spawn + mobs)
+    ------------------------------------------------ events
+    -- PlayEffect(888, "EnemySpawnIntroAnimation", nil, {id = ..., __entityModel = true}, Animations.movement.<mob>.spawnIn)
+    -- Fires when the enemies of a stage spawn (also the boss, e.g. curse_king): waitSpawn -> fighting.
+    connectNetworkEvent("PlayEffect", function(arg1, effectName)
+        if effectName == "EnemySpawnIntroAnimation" then
+            R.introAt = tick()
+        end
+    end)
+
     -- MatchResults_OutcomeBanner("victory", nil)
     connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
         if not State.AutoSolo then return end
