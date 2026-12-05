@@ -2173,6 +2173,30 @@ do
         end
     end
 
+    -- true when any argument (nested tables too) is the "EnemySpawnIntroAnimation" effect name
+    function R.hasIntro(value, depth)
+        if type(value) == "string" then
+            return value:lower():find("enemyspawnintro", 1, true) ~= nil
+        elseif type(value) == "table" and depth < 3 then
+            for k, v in pairs(value) do
+                if R.hasIntro(k, depth + 1) or R.hasIntro(v, depth + 1) then return true end
+            end
+        end
+        return false
+    end
+
+    -- called with the arguments of every PlayEffect: remembers the last effect + marks a stage intro
+    function R.onPlayEffect(args)
+        R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
+        R.lastEffectAt = tick()
+        for i = 1, args.n do
+            if R.hasIntro(args[i], 0) then
+                R.introAt = tick()
+                return
+            end
+        end
+    end
+
     -- hooks every RemoteEvent once: chest ids (needed to open chests) + the vote card ids the server offers
     function R.hook()
         if R.hooked then return end
@@ -2182,10 +2206,11 @@ do
             if not net then return end
 
             local function hook(remote)
-                if not remote:IsA("RemoteEvent") then return end
+                if not (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then return end
                 table.insert(State.Connections, remote.OnClientEvent:Connect(function(...)
                     if not (State.Running and State.AutoSolo) then return end
                     local args = table.pack(...)
+                    if remote.Name == "PlayEffect" then R.onPlayEffect(args) end
                     for i = 1, args.n do
                         if remote.Name ~= "AwardDrops" then scanForIds(args[i], remote.Name, 0, "arg" .. i) end
                         R.scanCards(args[i], 0)
@@ -2407,6 +2432,7 @@ do
     function R.begin()
         R.stage = "waitSpawn"
         R.stageAt = tick()
+        R.warnedIntro = false
         R.introFrom = R.stageAt - C.INTRO_LOOKBACK -- the first intro may have played just before the hub started
         R.bossSeen, R.sawEnemies = false, false
         R.fightAt = 0
@@ -2439,18 +2465,19 @@ do
     -- stage cleared and no boss was seen (stage 1 - 3): choose one of the two cards, wait 5 s,
     -- Raid_ReadyNextStage, then wait for PlayEffect "EnemySpawnIntroAnimation" (= the next stage started)
     function R.nextStage()
+        R.introFrom = tick() -- only an intro AFTER the clear starts the next stage (it can already play while the card is chosen)
         R.voteCard()
         task.wait(C.CARD_WAIT)
         R.target = nil
         State.Fight = nil
         R.stageAt = tick()
-        R.introFrom = R.stageAt -- only an intro AFTER this point starts the next stage
         R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
         R.stage = "waitSpawn"
         R.noEnemiesAt = nil
         R.sawEnemies = false
         R.bossSeen = false
+        R.warnedIntro = false
     end
 
     function R.sendRetry()
@@ -2524,6 +2551,14 @@ do
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
                 R.startFighting(now) -- intro event missed / the hub loaded in the middle of a stage: enemies are here
             else
+                if not R.warnedIntro and now - R.stageAt >= 15 then
+                    R.warnedIntro = true
+                    local net = ReplicatedStorage:FindFirstChild("Network")
+                    local remote = net and net:FindFirstChild("PlayEffect")
+                    warn(("[Seoul Hub] Raid: no EnemySpawnIntroAnimation after 15s | PlayEffect remote: %s | last PlayEffect: %s"):format(
+                        remote and remote.ClassName or "NOT FOUND",
+                        R.lastEffect and (R.lastEffect .. string.format(" (%.0fs ago)", now - R.lastEffectAt)) or "none received"))
+                end
                 return
             end
         end
@@ -2643,10 +2678,8 @@ do
     ------------------------------------------------ events
     -- PlayEffect(888, "EnemySpawnIntroAnimation", nil, {id = ..., __entityModel = true}, Animations.movement.<mob>.spawnIn)
     -- Fires when the enemies of a stage spawn (also the boss, e.g. curse_king): waitSpawn -> fighting.
-    connectNetworkEvent("PlayEffect", function(arg1, effectName)
-        if effectName == "EnemySpawnIntroAnimation" then
-            R.introAt = tick()
-        end
+    connectNetworkEvent("PlayEffect", function(...)
+        R.onPlayEffect(table.pack(...))
     end)
 
     -- MatchResults_OutcomeBanner("victory", nil)
