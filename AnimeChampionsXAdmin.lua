@@ -2067,6 +2067,8 @@ do
         cometAt = 0,            -- last PlayEffect "EnemySpawnComet" (a wave is about to spawn)
         cometPos = nil,         -- where that comet landed = where the enemies appear
         readyAt = 0,            -- when the current stage began (Raid_ReadyNextStage sent / raid entered)
+        handledAt = 0,          -- timestamp of the last intro / comet that already reset the state
+        wasAtSpawn = false,     -- the player stood on the SpawnLocation in the previous step
         outAt = nil,            -- since when workspace.Maps.primary is gone
         sawEnemies = false,     -- an enemy was seen in the current stage
         fightAt = 0,            -- when the current stage started fighting
@@ -2086,8 +2088,8 @@ do
     local C = {
         NO_ENEMY_WAIT = 8,      -- seconds without any enemy detected in workspace -> choose a card
         NEXT_STAGE_WAIT = 5,    -- seconds to wait after Raid_ReadyNextStage before checking for the stage start
-        SPAWN_RADIUS = 20,      -- studs: the player counts as "standing on the SpawnLocation" inside this distance
-        SPAWN_WAIT_MAX = 20,    -- safety: no PlayEffect / intro / SpawnLocation seen this long after the wait -> look for enemies anyway
+        SPAWN_RADIUS = 10,      -- studs: the player counts as "standing on the SpawnLocation" inside this distance
+        SPAWN_WAIT_MAX = 8,    -- safety: no PlayEffect / intro / SpawnLocation seen this long after the wait -> look for enemies anyway
         CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
         BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
         BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
@@ -2638,28 +2640,40 @@ do
             R.inTransition = false -- Arrive was missed
         end
 
-        ---------------------------------------- wait for the stage start
-        -- stage started = PlayEffect (intro animation / spawn comet) seen, OR the player stands on the SpawnLocation.
-        -- Then the enemies are searched in workspace, teleported to and attacked.
-        if R.stage == "waitSpawn" then
-            if R.victory then R.stage = "chest"; R.chestStart = now; return end
+        ---------------------------------------- stage start detection (checked in waitSpawn AND while fighting)
+        -- A PlayEffect (spawn intro animation / spawn comet) or the player standing on the SpawnLocation
+        -- ALWAYS resets the stage state, then the enemies are searched in workspace, teleported to and attacked.
+        if R.stage == "waitSpawn" or R.stage == "fighting" then
+            if R.victory then R.stage = "chest"; R.chestStart = now; R.target = nil; return end
             if R.defeat then R.finish(true) return end
 
             local reason
-            if R.introSeen() then
-                reason = "spawn intro animation"
-            elseif R.cometSeen() then
-                reason = "PlayEffect"
-            elseif R.atSpawn(root) then
-                reason = "standing on the SpawnLocation"
-            elseif now - R.stageAt >= C.SPAWN_WAIT_MAX then
-                reason = "timeout"
+            local ev = math.max(R.introAt, R.cometAt)
+            if ev > R.handledAt and ev >= R.readyAt then
+                R.handledAt = ev
+                reason = (R.introAt >= R.cometAt) and "spawn intro animation" or "PlayEffect"
             end
-            if not reason then return end
 
-            R.goComet(root, now)
-            R.setStatus("stage started (" .. reason .. ")")
-            R.startFighting(now)
+            local atSpawn = R.atSpawn(root)
+            if atSpawn and not R.wasAtSpawn then
+                reason = reason or "standing on the SpawnLocation" -- just arrived on the SpawnLocation
+            end
+            R.wasAtSpawn = atSpawn
+
+            if not reason and R.stage == "waitSpawn" then
+                if atSpawn then
+                    reason = "standing on the SpawnLocation"
+                elseif now - R.stageAt >= C.SPAWN_WAIT_MAX then
+                    reason = "timeout"
+                end
+            end
+
+            if reason then
+                R.resetStageState() -- forget target, fight, skipped enemies, enemy timers
+                R.setStatus("stage start (" .. reason .. ")")
+                R.goComet(root, now)
+                R.startFighting(now) -- find enemies in workspace -> teleport -> attack
+            end
         end
 
         ---------------------------------------- fighting: find target and attack
