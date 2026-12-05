@@ -2045,22 +2045,26 @@ AutoTab:Toggle({
 ----------------------------------------------------------------
 do
     local R = {
-        -- raid state machine: idle -> waitIntro -> fighting -> chest -> completed
+        -- idle -> waitIntro -> fighting -> (card + next stage) -> waitIntro -> ... -> chest -> completed
         stage = "idle",
         stageAt = 0,
+        wave = 1,               -- raid stage number: 1, 2, 3 = enemies, 4 = boss
         entered = false,        -- Entry Raid was already sent for this toggle
         introAt = 0,            -- last "EnemySpawnIntroAnimation"
         victory = false,        -- MatchResults_OutcomeBanner("victory")
         defeat = false,
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
+        bossSeen = false,       -- a boss model was seen in this run
+        sawEnemies = false,     -- an enemy was seen in the current stage
+        fightAt = 0,            -- when the current stage started fighting
         noEnemiesAt = nil,
-        target = nil,           -- { model, start, lastAttack }
+        target = nil,           -- { model, start, lastAttack, rank, timeout }
         skipped = setmetatable({}, { __mode = "k" }),
         baseline = setmetatable({}, { __mode = "k" }),
         lastVote = 0,
         voteCount = 0,
-        seens = {},         -- [Id] = tick() (card ids seen in server events)
+        seenCards = {},         -- [cardId] = tick() (card ids seen in server events)
         hooked = false,
         warnedNoRaid = false,
         -- chest phase
@@ -2068,18 +2072,23 @@ do
     }
 
     local C = {
-        NO_ENEMY_WAIT = 5,      -- seconds without enemies (and no victory) -> vote a card + next stage
+        NO_ENEMY_WAIT = 5,      -- seconds without enemies -> the stage is cleared
+        NO_SEEN_TIMEOUT = 20,   -- no enemy was ever found in a stage: treat it as cleared after this long
+        CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
+        LAST_NORMAL_STAGE = 3,  -- stages 1 - 3 are enemies, stage 4 is the boss
+        BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
+        BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
         SPAWN_RADIUS = 80,      -- studs: closer than this to primary.SpawnLocation = "standing in the spawn"
         LOBBY_SLOT = 1,         -- Lobby_SetReady(true, LOBBY_SLOT)
         VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
         FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
-        INTRO_FALLBACK = 3,     -- waitIntro: enemies found this long after the stage began = wave started
+        INTRO_FALLBACK = 3,     -- waitIntro: enemies found this long after the stage began = stage started
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
     local CARDS = { "quickcast", "overload", "finisher", "elemental_fury", "killer_instinct", "second_wind", "no_respite", "grievous_wounds", "double_dose", "hold_the_line" }
     local CARD_KEY = {}
-    for _, id in ipairs(CARDS) do CARD_KEY[id:gsub("_", "")] = id end
+    for _, id in ipairs(CARDS) do CARD_KEY[(id:gsub("_", ""))] = id end
 
     local RAID_ORDER = { "marines", "fire_clan", "curse_city" }
     local RAID_DISPLAY = { marines = "Marines", fire_clan = "Fire Clan", curse_city = "Curse City" }
@@ -2089,7 +2098,7 @@ do
         RAID_ID_BY_DISPLAY[RAID_DISPLAY[id]] = id
     end
 
-    State.RaidChoice = ""   -- marines / curse_city
+    State.RaidChoice = ""   -- marines / fire_clan / curse_city
     State.RaidTier = 1      -- 1 - 3
     State.AutoSolo = false
     State.AutoRepeat = false
@@ -2213,35 +2222,57 @@ do
         return found
     end
 
+    -- choose ONE of the two offered cards (random); nothing found: random from the whole list
     function R.voteCard()
         local offered = R.offeredCards()
-        local pool = (#offered > 0) and offered or CARDS -- nothing found: random from the whole list
+        local pool = (#offered > 0) and offered or CARDS
         local card = pool[math.random(#pool)]
         R.fire("Raid_VoteCard", card)
     end
 
     ------------------------------------------------ enemies
-    -- living enemies sorted by distance: known mobs, or models with an ECS entity
+    -- attack order (lower = first), the same order as Auto Boss:
+    --   0 coffins (Fire Clan)   1 marine_phone   2 marine_lieutenant   3 Snake Ninja (before the other enemies)
+    --   4 every other enemy     5 the other bosses (after the enemies)
+    function R.rankOf(name)
+        if isCoffinName(name) then return 0 end
+        local p = PRIORITY_ENEMIES[name]
+        if p then return p end
+        if isBossName(name) then return (name == SNAKE_NINJA) and 3 or 5 end
+        return 4
+    end
+
+    -- living enemies + bosses, sorted by rank then distance.  Second result: an enemy is alive but skipped for now
+    -- Marines = pirate enemies / marine_captain / phone, Fire Clan = ninja enemies / snake_ninja / coffins,
+    -- Curse City = city enemies (incl. Veil Vessels) / curse_king.
     function R.enemies(fromPos, now)
         local rootInst = getEnemiesRoot()
         local realFolder = rootInst ~= workspace
-        local found = {}
+        local found, seen = {}, {}
+        local anySkipped = false
 
         local function consider(inst)
-            if not inst:IsA("Model") then return end
-            local s = R.skipped[inst]
-            if s and now - s < SKIP_TIME then return end
+            if not inst or seen[inst] or not inst:IsA("Model") then return end
+            seen[inst] = true
             if Players:GetPlayerFromCharacter(inst) then return end
             if not isAlive(inst) then return end
 
-            if not KnownEnemyNames[inst.Name] then
+            local name = inst.Name
+            local known = KnownEnemyNames[name] or isBossName(name) or isCoffinName(name) or (PRIORITY_ENEMIES[name] ~= nil)
+            if not known then
                 if not realFolder and R.baseline[inst] then return end
                 if entityOfModel(inst) == nil then return end
             end
 
+            local s = R.skipped[inst]
+            if s and now - s < SKIP_TIME then
+                anySkipped = true
+                return
+            end
+
             local ok, pivot = pcall(function() return inst:GetPivot() end)
             if ok then
-                table.insert(found, { model = inst, name = inst.Name, dist = (pivot.Position - fromPos).Magnitude })
+                table.insert(found, { model = inst, name = name, rank = R.rankOf(name), dist = (pivot.Position - fromPos).Magnitude })
             end
         end
 
@@ -2251,29 +2282,57 @@ do
                 for _, sub in ipairs(child:GetChildren()) do consider(sub) end
             end
         end
-        table.sort(found, function(a, b) return a.dist < b.dist end)
-        return found
+        -- bosses / coffins / phone can spawn straight in workspace
+        for _, child in ipairs(workspace:GetChildren()) do
+            local n = child.Name
+            if isBossName(n) or isCoffinName(n) or PRIORITY_ENEMIES[n] then consider(child) end
+        end
+        -- Curse City: workspace.Maps.city.Enemies.VeilVessels
+        local veil = getVeilFolder()
+        if veil then
+            for _, child in ipairs(veil:GetChildren()) do consider(child) end
+        end
+
+        table.sort(found, function(a, b)
+            if a.rank ~= b.rank then return a.rank < b.rank end
+            return a.dist < b.dist
+        end)
+        return found, anySkipped
     end
 
-    -- teleport to the closest enemy and attack it like Auto Farm.  true = there is something to fight
+    -- teleport to the best target and attack it like Auto Farm.  true = there is still something to fight
     function R.fightStep(root, now)
+        local list, anySkipped = R.enemies(root.Position, now)
+
+        for _, e in ipairs(list) do
+            if isBossName(e.name) then
+                R.bossSeen = true
+                break
+            end
+        end
+
         local cur = R.target
         if cur then
-            if isAlive(cur.model) and now - cur.start <= ENGAGE_TIMEOUT then
-                if now - cur.lastAttack >= REENGAGE_INTERVAL then
-                    cur.lastAttack = now
-                    attackEnemy(cur.model)
+            local better = list[1] ~= nil and list[1].rank < cur.rank -- e.g. the phone spawned while fighting a grunt
+            if isAlive(cur.model) and not better then
+                if now - cur.start <= cur.timeout then
+                    if now - cur.lastAttack >= REENGAGE_INTERVAL then
+                        cur.lastAttack = now
+                        attackEnemy(cur.model)
+                    end
+                    return true
                 end
+                R.skipped[cur.model] = now -- timed out: leave it for a while
+                R.target = nil
+                State.Fight = nil
                 return true
             end
-            if isAlive(cur.model) then R.skipped[cur.model] = now end -- timed out: leave it for a while
-            R.target = nil
+            R.target = nil -- dead, or replaced by a higher priority target
             State.Fight = nil
         end
 
-        local list = R.enemies(root.Position, now)
         local t = list[1]
-        if not t then return false end
+        if not t then return anySkipped end
 
         local teleported = false
         if t.dist > TELEPORT_MIN_DIST then
@@ -2291,7 +2350,10 @@ do
         if teleported then task.wait(ENGAGE_SLEEP) end
 
         if engageWithRetry(t.model, ENGAGE_RETRY_TIME) then
-            R.target = { model = t.model, start = tick(), lastAttack = tick() }
+            R.target = {
+                model = t.model, start = tick(), lastAttack = tick(), rank = t.rank,
+                timeout = isBossName(t.name) and C.BOSS_FIGHT or ENGAGE_TIMEOUT,
+            }
         else
             R.skipped[t.model] = tick()
             State.Fight = nil
@@ -2304,6 +2366,9 @@ do
     function R.begin()
         R.stage = "waitIntro"
         R.stageAt = tick()
+        R.wave = 1
+        R.bossSeen, R.sawEnemies = false, false
+        R.fightAt = 0
         R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
         R.noEnemiesAt = nil
         R.target = nil
@@ -2330,16 +2395,20 @@ do
         R.fire("Lobby_SetReady", true, C.LOBBY_SLOT)
     end
 
-    -- no enemies for NO_ENEMY_WAIT seconds and no victory: vote a card, then go to the next stage
+    -- stage cleared (stage 1 - 3): choose one of the two cards, wait 5 s, Raid_ReadyNextStage,
+    -- then wait for the next "EnemySpawnIntroAnimation"
     function R.nextStage()
         R.voteCard()
-        task.wait(1.2)
-        R.fire("Raid_ReadyNextStage")
-        R.stage = "waitIntro"
-        R.stageAt = tick()
-        R.noEnemiesAt = nil
+        task.wait(C.CARD_WAIT)
         R.target = nil
         State.Fight = nil
+        R.introAt = 0
+        R.stageAt = tick()           -- intro events after this moment belong to the next stage
+        R.fire("Raid_ReadyNextStage")
+        R.wave += 1
+        R.stage = "waitIntro"
+        R.noEnemiesAt = nil
+        R.sawEnemies = false
     end
 
     function R.sendRetry()
@@ -2362,6 +2431,13 @@ do
         return primary and primary:FindFirstChild(name, true)
     end
 
+    function R.startFighting(now)
+        R.stage = "fighting"
+        R.fightAt = now
+        R.noEnemiesAt = nil
+        R.sawEnemies = false
+    end
+
     function R.step()
         local char = LocalPlayer.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -2382,23 +2458,22 @@ do
         end
         if not root then return end
 
-        ---------------------------------------- waiting for the wave to spawn
+        ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation"
         if R.stage == "waitIntro" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
-            local introSeen = R.introAt > 0 and R.introAt >= R.stageAt - 10
-            if introSeen then
+            if R.defeat then R.finish(true) return end
+
+            if R.introAt > R.stageAt then
                 R.introAt = 0
-                R.stage = "fighting"
-                R.noEnemiesAt = nil
-            elseif now - R.stageAt >= C.INTRO_FALLBACK and #R.enemies(root.Position, now) > 0 then
-                R.stage = "fighting" -- the intro event was missed, but enemies are here
-                R.noEnemiesAt = nil
+                R.startFighting(now)
+            elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
+                R.startFighting(now) -- the intro event was missed (or the hub just loaded), but enemies are here
             else
                 return
             end
         end
 
-        ---------------------------------------- fighting (until victory / no enemies for 5 s)
+        ---------------------------------------- fighting: find target and attack
         if R.stage == "fighting" then
             if R.victory then
                 R.stage = "chest"
@@ -2408,12 +2483,26 @@ do
             end
             if R.defeat then R.finish(true) return end
 
-            if R.fightStep(root, now) then
+            local busy = R.fightStep(root, now)
+            local bossStage = R.wave > C.LAST_NORMAL_STAGE or R.bossSeen
+
+            if busy then
+                R.sawEnemies = true
                 R.noEnemiesAt = nil
+                if bossStage and now - R.fightAt > C.BOSS_STAGE_TIMEOUT then R.finish(true) end
             elseif not R.noEnemiesAt then
                 R.noEnemiesAt = now
             elseif now - R.noEnemiesAt >= C.NO_ENEMY_WAIT then
-                R.nextStage()
+                if bossStage then
+                    -- stage 4: no next stage, only the "victory" banner ends it
+                    -- (the chests already being there means the banner was missed)
+                    if R.chestByName(CHEST_NAMES[1]) or R.chestByName(CHEST_NAMES[2]) then
+                        R.stage = "chest"
+                        R.chestStart = now
+                    end
+                elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
+                    R.nextStage() -- stage 1 - 3 cleared
+                end
             end
             return
         end
@@ -2423,7 +2512,7 @@ do
             local name = CHEST_NAMES[R.chestI]
 
             if not name then
-                -- every chest handled: wait for MatchResults_Open = Raid Complete
+                -- every chest handled: MatchResults_Open = Raid Complete
                 if R.finishAt == 0 then R.finishAt = now end
                 if R.openedEvent then
                     R.finish(false)
@@ -2493,8 +2582,8 @@ do
 
         R.introAt = tick()
         if R.stage == "completed" then
-            R.begin() -- a new run (Auto Repeat): start over
-            R.stage = "fighting"
+            R.begin() -- a new run (Auto Repeat): start over at stage 1
+            R.startFighting(tick())
         end
     end)
 
@@ -2588,7 +2677,7 @@ do
     RaidTab:Toggle({
         Title = "Auto Solo Raid",
         Flag = "AutoSoloRaidToggle",
-        Desc = "Not in the raid: Entry Raid once. In the raid: fights every wave, votes cards, opens the chests.",
+        Desc = "Not in the raid: Entry Raid once. In the raid: stage 1-3 enemies (card + next stage), stage 4 boss, chests.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
