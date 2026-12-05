@@ -2305,15 +2305,47 @@ do
     ----------------------------------------------------------------
     -- A) paste above R.rankOf
     ----------------------------------------------------------------
-    function R.ecsModels()
+    function R.ecsEntries()
         local out = {}
         if not (Mods.Ready or loadMods(1)) then return out end
         pcall(function()
-            for _, m in Mods.Query do
-                if typeof(m) == "Instance" and m:IsA("Model") then table.insert(out, m) end
+            for entity, m in Mods.Query do
+                if typeof(m) == "Instance" and m:IsA("Model") then
+                    local team
+                    pcall(function() team = Mods.World:get(entity, Mods.Components.Team) end)
+                    table.insert(out, { model = m, entity = entity, team = team })
+                end
             end
         end)
         return out
+    end
+    
+    -- kept for R.snapshot (fallback baseline)
+    function R.ecsModels()
+        local out = {}
+        for _, e in ipairs(R.ecsEntries()) do table.insert(out, e.model) end
+        return out
+    end
+    
+    local function primitiveTeam(t)
+        local k = type(t)
+        return k == "string" or k == "number" or k == "boolean"
+    end
+    
+    -- Team of the local player (cached once found). nil = unknown -> the old baseline logic is used.
+    function R.myTeam(entries)
+        if R.myTeamValue ~= nil then return R.myTeamValue end
+    
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        for _, e in ipairs(entries) do
+            if e.team ~= nil and primitiveTeam(e.team)
+                and (e.model == char or e.model:IsDescendantOf(char) or char:IsDescendantOf(e.model)) then
+                R.myTeamValue = e.team
+                return e.team
+            end
+        end
+        return nil
     end
 
     -- everything that exists right now: whatever spawns AFTER the snapshot is an enemy of the new stage
@@ -2341,47 +2373,66 @@ do
     ----------------------------------------------------------------
     -- B) replacement for R.enemies
     ----------------------------------------------------------------
-    -- living enemies + bosses, sorted by rank then distance.  Second result: an enemy is alive but skipped for now
-    -- Marines = pirate enemies / marine_captain / phone, Fire Clan = ninja enemies / snake_ninja / coffins,
-    -- Curse City = city enemies (incl. Veil Vessels) / curse_king.
-    -- Besides the known names, EVERY model of the game's ECS that was not there when the stage began counts,
-    -- so enemies are found wherever they spawn and whatever they are called.
     function R.enemies(fromPos, now)
         local rootInst = getEnemiesRoot()
         local realFolder = rootInst ~= workspace
         local found, seen = {}, {}
         local anySkipped = false
-
+    
+        local entries = R.ecsEntries()
+        local byModel = {}
+        for _, e in ipairs(entries) do byModel[e.model] = e end
+        local mine = R.myTeam(entries)
+    
+        -- true = enemy, false = ally, nil = unknown
+        local function verdict(inst)
+            local e = byModel[inst]
+            if e and mine ~= nil and e.team ~= nil and primitiveTeam(e.team) then
+                return e.team ~= mine
+            end
+            return nil
+        end
+    
         local function consider(inst, fromEcs)
             if not inst or seen[inst] or not inst:IsA("Model") then return end
             if Players:GetPlayerFromCharacter(inst) then return end
             if not isAlive(inst) then return end
-
+    
             local name = inst.Name
             local known = KnownEnemyNames[name] or isBossName(name) or isCoffinName(name) or (PRIORITY_ENEMIES[name] ~= nil)
-            if not known then
+            local v = verdict(inst)
+    
+            if v == false then return end -- your own team (pets / champions)
+    
+            if not known and v ~= true then
+                -- no team information: fall back to the stage-start baseline
                 if fromEcs then
-                    if R.baseline[inst] then return end -- was already there when the stage began (pets, allies ...)
+                    if R.baseline[inst] then return end
                 else
                     if not realFolder and R.baseline[inst] then return end
-                    if entityOfModel(inst) == nil then return end
+                    if not byModel[inst] and entityOfModel(inst) == nil then return end
                 end
             end
-
+    
             seen[inst] = true
-
+    
             local s = R.skipped[inst]
             if s and now - s < SKIP_TIME then
                 anySkipped = true
                 return
             end
-
+    
             local ok, pivot = pcall(function() return inst:GetPivot() end)
             if ok then
-                table.insert(found, { model = inst, name = name, rank = R.rankOf(name), dist = (pivot.Position - fromPos).Magnitude })
+                table.insert(found, {
+                    model = inst,
+                    name = name,
+                    rank = R.rankOf(name),
+                    dist = (pivot.Position - fromPos).Magnitude,
+                })
             end
         end
-
+    
         for _, child in ipairs(rootInst:GetChildren()) do
             consider(child)
             if child:IsA("Folder") then
@@ -2398,9 +2449,9 @@ do
         if veil then
             for _, child in ipairs(veil:GetChildren()) do consider(child) end
         end
-        -- any new enemy known by the game, wherever it lives
-        for _, m in ipairs(R.ecsModels()) do consider(m, true) end
-
+        -- every enemy the game itself knows about
+        for _, e in ipairs(entries) do consider(e.model, true) end
+    
         table.sort(found, function(a, b)
             if a.rank ~= b.rank then return a.rank < b.rank end
             return a.dist < b.dist
@@ -2411,7 +2462,10 @@ do
     -- teleport to the best target and attack it like Auto Farm.  true = there is still something to fight
     function R.fightStep(root, now)
         local list, anySkipped = R.enemies(root.Position, now)
-
+    
+        local inList = {}
+        for _, e in ipairs(list) do inList[e.model] = true end
+    
         for _, e in ipairs(list) do
             if isBossName(e.name) then
                 R.bossSeen = true
@@ -2422,11 +2476,13 @@ do
                 break
             end
         end
-
+    
         local cur = R.target
         if cur then
-            local better = list[1] ~= nil and list[1].rank < cur.rank -- e.g. the phone spawned while fighting a grunt
-            if isAlive(cur.model) and not better then
+            local best = list[1]
+            local better = best ~= nil and best.rank < cur.rank -- e.g. the phone spawned while fighting a grunt
+    
+            if isAlive(cur.model) and inList[cur.model] and not better then
                 if now - cur.start <= cur.timeout then
                     if now - cur.lastAttack >= REENGAGE_INTERVAL then
                         cur.lastAttack = now
@@ -2439,13 +2495,15 @@ do
                 State.Fight = nil
                 return true
             end
-            R.target = nil -- dead, or replaced by a higher priority target
-            State.Fight = nil
+    
+            -- dead / no longer an enemy / replaced by a higher priority target.
+            -- State.Fight is kept so late AwardDrops of the kill can still be claimed.
+            R.target = nil
         end
-
+    
         local t = list[1]
         if not t then return anySkipped end
-
+    
         local teleported = false
         if t.dist > TELEPORT_MIN_DIST then
             teleported = true
@@ -2453,14 +2511,14 @@ do
             task.wait(TELEPORT_SLEEP)
             if not isAlive(t.model) then return true end
         end
-
+    
         -- isBoss = true: AwardDrops are claimed right away
         State.Fight = {
             model = t.model, name = t.name, start = tick(), killed = false, killAt = 0,
             lastDropAt = 0, dropsSinceKill = false, pending = nil, isBoss = true,
         }
         if teleported then task.wait(ENGAGE_SLEEP) end
-
+    
         if engageWithRetry(t.model, ENGAGE_RETRY_TIME) then
             R.target = {
                 model = t.model, start = tick(), lastAttack = tick(), rank = t.rank,
@@ -2661,7 +2719,11 @@ do
             R.wasAtSpawn = atSpawn
 
             if not reason and R.stage == "waitSpawn" then
-                if atSpawn then
+                -- realtime: any living enemy = the stage started, no need to wait for an event
+                local live = R.enemies(root.Position, now)
+                if #live > 0 then
+                    reason = "enemy detected"
+                elseif atSpawn then
                     reason = "standing on the SpawnLocation"
                 elseif now - R.stageAt >= C.SPAWN_WAIT_MAX then
                     reason = "timeout"
@@ -2936,7 +2998,7 @@ do
 
     task.spawn(function()
         while State.Running do
-            task.wait(0.5)
+            task.wait(0.2) -- was 0.5
             if State.AutoSolo then
                 local ok, err = pcall(R.step)
                 if not ok then warn("[Seoul Hub] Raid error: " .. tostring(err)) end
