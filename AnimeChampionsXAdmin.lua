@@ -2193,6 +2193,11 @@ do
         R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
         R.lastEffectAt = tick()
         if args[2] == "WallClose" then R.wallAt = tick() end
+        -- EnemySpawnComet(n, "EnemySpawnComet", nil, Vector3 <- where the enemies appear, 1.35, Color3)
+        if args[2] == "EnemySpawnComet" and typeof(args[4]) == "Vector3" then
+            R.cometPos = args[4]
+            R.cometAt = tick()
+        end
         for i = 1, args.n do
             if R.hasIntro(args[i], 0) then
                 R.introAt = tick()
@@ -2499,6 +2504,19 @@ do
         R.warnedIntro = false
     end
 
+    -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave, and the enemies
+    -- cannot be targeted for 5 - 14 s after they spawn. Do not wait there: go to the spawn comet position
+    -- (where the enemies appear) as soon as a wave spawns; Auto Raid then engages them from there.
+    function R.goComet(root, now)
+        if not (R.cometPos and root and R.cometAt) then return false end
+        if now - R.cometAt > 30 then return false end
+        if now - (R.cometGoAt or 0) < 3 then return false end
+        if (root.Position - R.cometPos).Magnitude <= 25 then return false end
+        R.cometGoAt = now
+        pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
+        return true
+    end
+
     function R.sendRetry()
         R.lastVote = tick()
         R.voteCount += 1
@@ -2572,6 +2590,7 @@ do
             if R.defeat then R.finish(true) return end
 
             if R.introSeen() then
+                R.goComet(root, now) -- leave the SpawnLocation: stand where the enemies spawn
                 R.startFighting(now) -- the stage intro played: find the enemies and attack
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
                 R.startFighting(now) -- intro event missed / the hub loaded in the middle of a stage: enemies are here
@@ -2599,6 +2618,7 @@ do
             if R.defeat then R.finish(true) return end
 
             local busy = R.fightStep(root, now)
+            if not busy then R.goComet(root, now) end -- no enemy found yet (still spawning): wait at the spawn point, not at the SpawnLocation
             local bossStage = R.bossSeen -- a boss was detected: this is the boss stage (stage 4)
 
             if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
