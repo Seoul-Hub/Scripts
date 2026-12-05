@@ -63,7 +63,7 @@ local State = {
     TargetNames = {},   -- [internalName] = true  (alien1, alien2, ...)
     TypeOrder = {},     -- selected internal names, in dropdown order (rotation list)
     TypeCursor = 1,     -- which type to try next
-    LastTypeIdx = 1,    -- index (in TypeOrder) of the type currently being fought
+    LastTypeIdx = 1,    -- index (in TypeOrder) of the type ly being fought
     Fight = nil,        -- active fight data, nil = mobs defeated / ready for next target
     Skipped = setmetatable({}, { __mode = "k" }), -- [model] = tick() when it had no prompt
 
@@ -1859,7 +1859,10 @@ local function currentEnemyOptions()
 end
 
 local function describeEnemies()
-    local mapText = CurrentMap and MapDisplay[CurrentMap] or "Unknown"
+    if CurrentMap == nil then
+        return "Map: Unknown" -- unknown map: do not show the selected enemies
+    end
+    local mapText = MapDisplay[CurrentMap]
     local sel = (#SelectedEnemyNames == 0) and "None" or table.concat(SelectedEnemyNames, ", ")
     return "Map: " .. mapText .. " | Selected: " .. sel
 end
@@ -2041,21 +2044,27 @@ AutoTab:Toggle({
 })
 
 ----------------------------------------------------------------
--- Raid tab
+-- Raid tab   (v3: stage = mobs, "in the raid" = primary.SpawnLocation exists)
+--
+-- HOW TO USE: in your script, replace the whole old Raid block
+--     from   "-- Raid tab"  /  do  local R = {
+--     to its closing   end   (just before "-- Summon tab")
+-- with everything in this file.
 ----------------------------------------------------------------
+-- Everything lives inside this do-block and in the table R, so it adds almost no top-level locals.
 do
     local R = {
-        -- idle -> waitIntro -> fighting -> (card + next stage) -> waitIntro -> ... -> chest -> completed
+        -- idle -> waitSpawn -> fighting -> (card + next stage) -> waitSpawn -> ... -> chest -> completed
         stage = "idle",
         stageAt = 0,
-        wave = 1,               -- raid stage number: 1, 2, 3 = enemies, 4 = boss
         entered = false,        -- Entry Raid was already sent for this toggle
-        introAt = 0,            -- last "EnemySpawnIntroAnimation"
         victory = false,        -- MatchResults_OutcomeBanner("victory")
         defeat = false,
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
-        bossSeen = false,       -- a boss model was seen in this run
+        bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
+        leftSpawn = false,      -- after the raid: the player left the spawn (Auto Repeat detection)
+        outAt = nil,            -- since when workspace.Maps.primary.SpawnLocation is gone
         sawEnemies = false,     -- an enemy was seen in the current stage
         fightAt = 0,            -- when the current stage started fighting
         noEnemiesAt = nil,
@@ -2075,14 +2084,13 @@ do
         NO_ENEMY_WAIT = 5,      -- seconds without enemies -> the stage is cleared
         NO_SEEN_TIMEOUT = 20,   -- no enemy was ever found in a stage: treat it as cleared after this long
         CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
-        LAST_NORMAL_STAGE = 3,  -- stages 1 - 3 are enemies, stage 4 is the boss
         BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
         BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
-        SPAWN_RADIUS = 80,      -- studs: closer than this to primary.SpawnLocation = "standing in the spawn"
+        SPAWN_RADIUS = 40,      -- studs: closer than this to primary.SpawnLocation = "standing in the spawn"
         LOBBY_SLOT = 1,         -- Lobby_SetReady(true, LOBBY_SLOT)
         VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
         FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
-        INTRO_FALLBACK = 3,     -- waitIntro: enemies found this long after the stage began = stage started
+        INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (hub loaded mid-stage)
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
@@ -2135,7 +2143,14 @@ do
         return maps and maps:FindFirstChild("primary")
     end
 
-    -- standing in workspace.Maps.primary.SpawnLocation (= inside the raid)
+    -- inside a raid = workspace.Maps.primary AND workspace.Maps.primary.SpawnLocation exist
+    -- (outside, workspace.Maps only has alien / ant / champion_city / city / ninja / pirate)
+    function R.inRaid()
+        local primary = R.primary()
+        return primary ~= nil and primary:FindFirstChild("SpawnLocation") ~= nil
+    end
+
+    -- standing in workspace.Maps.primary.SpawnLocation
     function R.standing(root)
         local primary = R.primary()
         local spawn = primary and primary:FindFirstChild("SpawnLocation")
@@ -2364,10 +2379,10 @@ do
 
     ------------------------------------------------ raid flow
     function R.begin()
-        R.stage = "waitIntro"
+        R.stage = "waitSpawn"
         R.stageAt = tick()
-        R.wave = 1
         R.bossSeen, R.sawEnemies = false, false
+        R.leftSpawn = false
         R.fightAt = 0
         R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
         R.noEnemiesAt = nil
@@ -2395,20 +2410,19 @@ do
         R.fire("Lobby_SetReady", true, C.LOBBY_SLOT)
     end
 
-    -- stage cleared (stage 1 - 3): choose one of the two cards, wait 5 s, Raid_ReadyNextStage,
-    -- then wait for the next "EnemySpawnIntroAnimation"
+    -- stage cleared and no boss was seen (stage 1 - 3): choose one of the two cards, wait 5 s,
+    -- Raid_ReadyNextStage, then wait until the player stands in primary.SpawnLocation again
     function R.nextStage()
         R.voteCard()
         task.wait(C.CARD_WAIT)
         R.target = nil
         State.Fight = nil
-        R.introAt = 0
-        R.stageAt = tick()           -- intro events after this moment belong to the next stage
+        R.stageAt = tick()
         R.fire("Raid_ReadyNextStage")
-        R.wave += 1
-        R.stage = "waitIntro"
+        R.stage = "waitSpawn"
         R.noEnemiesAt = nil
         R.sawEnemies = false
+        R.bossSeen = false
     end
 
     function R.sendRetry()
@@ -2436,6 +2450,7 @@ do
         R.fightAt = now
         R.noEnemiesAt = nil
         R.sawEnemies = false
+        R.bossSeen = false
     end
 
     function R.step()
@@ -2444,10 +2459,10 @@ do
         local now = tick()
 
         ---------------------------------------- not in the raid yet
+        -- workspace.Maps has primary + primary.SpawnLocation only inside a raid
         if R.stage == "idle" then
-            if not root then return end
-            if R.standing(root) then
-                R.begin() -- standing in primary.SpawnLocation: skip the entry, the raid is running
+            if R.inRaid() then
+                R.begin() -- in the raid: nothing to enter
             else
                 if not R.entered then
                     R.entered = true -- Entry Raid only once
@@ -2455,19 +2470,30 @@ do
                 end
                 return
             end
+        elseif not R.inRaid() then
+            -- the raid is gone (teleported out): start over from "not in a raid"
+            R.outAt = R.outAt or now
+            if now - R.outAt > 10 then
+                R.stage = "idle"
+                R.outAt = nil
+                R.target = nil
+                State.Fight = nil
+            end
+            return
+        else
+            R.outAt = nil
         end
         if not root then return end
 
-        ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation"
-        if R.stage == "waitIntro" then
+        ---------------------------------------- wait until the player stands in primary.SpawnLocation
+        if R.stage == "waitSpawn" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
             if R.defeat then R.finish(true) return end
 
-            if R.introAt > R.stageAt then
-                R.introAt = 0
-                R.startFighting(now)
+            if R.standing(root) then
+                R.startFighting(now) -- standing in the spawn: find target and attack
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
-                R.startFighting(now) -- the intro event was missed (or the hub just loaded), but enemies are here
+                R.startFighting(now) -- the hub loaded in the middle of a stage: enemies are here
             else
                 return
             end
@@ -2484,7 +2510,7 @@ do
             if R.defeat then R.finish(true) return end
 
             local busy = R.fightStep(root, now)
-            local bossStage = R.wave > C.LAST_NORMAL_STAGE or R.bossSeen
+            local bossStage = R.bossSeen -- a boss was detected: this is the boss stage (stage 4)
 
             if busy then
                 R.sawEnemies = true
@@ -2494,14 +2520,14 @@ do
                 R.noEnemiesAt = now
             elseif now - R.noEnemiesAt >= C.NO_ENEMY_WAIT then
                 if bossStage then
-                    -- stage 4: no next stage, only the "victory" banner ends it
+                    -- boss stage: no card, no next stage, only the "victory" banner ends it
                     -- (the chests already being there means the banner was missed)
                     if R.chestByName(CHEST_NAMES[1]) or R.chestByName(CHEST_NAMES[2]) then
                         R.stage = "chest"
                         R.chestStart = now
                     end
                 elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
-                    R.nextStage() -- stage 1 - 3 cleared
+                    R.nextStage() -- no boss was detected: stage 1 - 3 cleared
                 end
             end
             return
@@ -2570,23 +2596,19 @@ do
             if State.AutoRepeat and R.voteCount < 4 and now - R.lastVote >= 4 then
                 R.sendRetry()
             end
+
+            -- a new run (Auto Repeat) puts the player back in primary.SpawnLocation: start over at stage 1
+            if not R.standing(root) then
+                R.leftSpawn = true
+            elseif State.AutoRepeat and now - R.stageAt >= 10 and (R.leftSpawn or now - R.stageAt >= 25) then
+                R.begin()
+                R.startFighting(now)
+            end
             return
         end
     end
 
-    ------------------------------------------------ events
-    -- PlayEffect(9, "EnemySpawnIntroAnimation", nil, {id=..., __entityModel=true}, Animations.movement.default.spawnIn)
-    connectNetworkEvent("PlayEffect", function(arg1, effectName)
-        if effectName ~= "EnemySpawnIntroAnimation" then return end
-        if not State.AutoSolo then return end
-
-        R.introAt = tick()
-        if R.stage == "completed" then
-            R.begin() -- a new run (Auto Repeat): start over at stage 1
-            R.startFighting(tick())
-        end
-    end)
-
+    ------------------------------------------------ events (no PlayEffect: stages are detected by standing in the spawn + mobs)
     -- MatchResults_OutcomeBanner("victory", nil)
     connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
         if not State.AutoSolo then return end
@@ -2677,7 +2699,7 @@ do
     RaidTab:Toggle({
         Title = "Auto Solo Raid",
         Flag = "AutoSoloRaidToggle",
-        Desc = "Not in the raid: Entry Raid once. In the raid: stage 1-3 enemies (card + next stage), stage 4 boss, chests.",
+        Desc = "Not in a raid: Entry Raid once. In the raid: enemies -> card -> next stage, boss stage, chests.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
