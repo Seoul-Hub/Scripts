@@ -2043,7 +2043,13 @@ AutoTab:Toggle({
 })
 
 ----------------------------------------------------------------
--- Raid tab
+-- Raid tab  (FULL SECTION: Raid logic + realtime enemies + card detection)
+--
+-- REPLACE everything from the line
+--     -- RAID CARDS FIX  (one block)
+-- down to and including the last loop
+--     task.spawn(function() while State.Running do task.wait(0.2) ... pcall(R.step) ... end end)
+-- (the lines just above "-- Summon tab") with this whole file.
 ----------------------------------------------------------------
 do
     local R = {
