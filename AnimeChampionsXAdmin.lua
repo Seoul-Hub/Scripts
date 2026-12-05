@@ -2066,9 +2066,7 @@ do
         introFrom = 0,          -- an intro / comet only counts for the current stage when it fired after this time
         cometAt = 0,            -- last PlayEffect "EnemySpawnComet" (a wave is about to spawn)
         cometPos = nil,         -- where that comet landed = where the enemies appear
-        waitingWave = false,    -- waitSpawn after a wave was cleared (more waves expected)
-        scoutAt = 0,            -- last scouting teleport
-        scoutI = 0,
+        readyAt = 0,            -- when the current stage began (Raid_ReadyNextStage sent / raid entered)
         outAt = nil,            -- since when workspace.Maps.primary is gone
         sawEnemies = false,     -- an enemy was seen in the current stage
         fightAt = 0,            -- when the current stage started fighting
@@ -2086,8 +2084,8 @@ do
     }
 
     local C = {
-        NO_ENEMY_WAIT = 5,      -- seconds without enemies -> the stage is cleared
-        NO_SEEN_TIMEOUT = 20,   -- no enemy was ever found in a stage: treat it as cleared after this long
+        NO_ENEMY_WAIT = 8,      -- seconds without any enemy detected in workspace -> choose a card
+        NEXT_STAGE_WAIT = 8,    -- seconds to wait after Raid_ReadyNextStage before looking for enemies
         CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
         BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
         BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
@@ -2097,9 +2095,6 @@ do
         INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (intro event missed / hub loaded mid-stage)
         BOSS_STAGE = 4,         -- boss stage = last stage
         INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
-        WAVE_WAIT = 25,         -- after a wave was cleared: no next wave for this long = the stage is over (card + next stage)
-        SCOUT_AFTER = 12,       -- stage start: nothing spawned / no comet for this long -> walk to spawn points to find the enemies
-        SCOUT_STEP = 5,         -- seconds between two scouting teleports
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
@@ -2164,9 +2159,9 @@ do
         return R.introAt > 0 and R.introAt >= R.introFrom
     end
 
-    -- an EnemySpawnComet fired for the current stage / wave (after R.introFrom)
+    -- an EnemySpawnComet fired for the current stage (after R.readyAt)
     function R.cometSeen()
-        return R.cometAt > 0 and R.cometAt >= R.introFrom
+        return R.cometAt > 0 and R.cometAt >= R.readyAt
     end
 
     function R.shown(d, pg)
@@ -2485,11 +2480,9 @@ do
         R.stageNo = 1
         R.stageClear = false
         R.isBoss = false
-        R.stage = "waitSpawn"
+        R.stage = "fighting"
         R.stageAt = tick()
-        R.warnedIntro = false
-        R.waitingWave = false
-        R.introFrom = R.stageAt - C.INTRO_LOOKBACK -- the first intro may have played just before the hub started
+        R.readyAt = R.stageAt - C.INTRO_LOOKBACK -- a comet that played just before the hub started still counts
         R.bossSeen, R.sawEnemies = false, false
         R.fightAt = 0
         R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
@@ -2499,7 +2492,7 @@ do
         R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
         R.finishAt = 0
         R.baseline =  R.snapshot()
-        R.setStatus("waiting for the spawn")
+        R.startFighting(R.stageAt) -- enemies are searched in workspace right away (no event needed)
     end
 
     -- Entry Raid (once): choose the raid + tier, then ready up
@@ -2519,49 +2512,28 @@ do
         R.fire("Lobby_SetReady", true, C.LOBBY_SLOT)
     end
 
-    -- stage cleared and no boss was seen (stage 1 - 3): choose one of the two cards, wait 5 s,
-    -- Raid_ReadyNextStage, then wait for the next stage to start (intro / comet / enemies)
+    -- no enemy detected in workspace for NO_ENEMY_WAIT seconds (and no boss seen): choose one of the two cards,
+    -- wait CARD_WAIT, Raid_ReadyNextStage, then wait NEXT_STAGE_WAIT (8 s) and look for the enemies in workspace again
     function R.nextStage()
-        R.introFrom = tick() -- only an intro / comet AFTER the clear starts the next stage (it can already play while the card is chosen)
-        R.waitingWave = false
         R.voteCard()
-        R.stageClear = true -- Stage Clear = true (card chosen)
+        R.stageClear = true
         R.setStatus("cleared, card chosen")
 
-        task.wait(C.CARD_WAIT) -- sleep 5 s
+        task.wait(C.CARD_WAIT)
 
         R.target = nil
         State.Fight = nil
-        R.stageAt = tick()
         R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
+        R.readyAt = tick()
 
         R.stageNo += 1 -- stage 1 -> 2 -> 3 ... (TeleportTransition_Begin corrects it with the real number)
-        R.isBoss = false
-        R.stage = "waitSpawn" -- now wait for the next stage to start
-        R.noEnemiesAt = nil
-        R.sawEnemies = false
-        R.bossSeen = false
-        R.warnedIntro = false
-        R.setStatus("waiting for the spawn")
-    end
+        R.setStatus("next stage, waiting " .. C.NEXT_STAGE_WAIT .. "s")
 
-    -- A stage has several waves (log: spawn -> kill -> WallClose -> next spawn ~9 s later, 3 waves per stage).
-    -- The gate closing (PlayEffect "WallClose") after the kills means: wave cleared, the stage goes on.
-    -- Only the LAST wave has no WallClose: that one ends the stage (card + Raid_ReadyNextStage).
-    -- If the next wave never comes (WAVE_WAIT), waitSpawn treats the stage as over and chooses the card anyway.
-    function R.nextWave(now)
-        R.target = nil
-        State.Fight = nil
-        R.stage = "waitSpawn"
-        R.stageAt = now
-        R.introFrom = R.wallAt -- the next wave's spawn intro / comet comes after the gate closed
-        R.waitingWave = true
-        R.noEnemiesAt = nil
-        R.sawEnemies = false
-        R.bossSeen = false
-        R.warnedIntro = false
-        R.setStatus("wave cleared, waiting for the next wave")
+        task.wait(C.NEXT_STAGE_WAIT) -- sleep 8 s after Next Stage
+
+        R.resetStageState()
+        R.startFighting(tick())
     end
 
     -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave, and the enemies
@@ -2570,38 +2542,12 @@ do
     function R.goComet(root, now)
         if not (R.cometPos and root and R.cometAt) then return false end
         if now - R.cometAt > 30 then return false end
+        if R.cometAt < R.readyAt then return false end -- comet of an older stage
         if now - (R.cometGoAt or 0) < 3 then return false end
         if (root.Position - R.cometPos).Magnitude <= 25 then return false end
         R.cometGoAt = now
         pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
         return true
-    end
-
-    -- Fallback when no intro / comet / enemy was found for a while (the enemies are far away and not streamed in,
-    -- so the client does not even have their models): walk to the spawn-like parts inside workspace.Maps.primary.
-    function R.scoutPoints()
-        local out = {}
-        local primary = R.primary()
-        if not primary then return out end
-        for _, d in ipairs(primary:GetDescendants()) do
-            if d:IsA("BasePart") and not d:IsA("SpawnLocation") then
-                local n = d.Name:lower()
-                if n:find("spawn", 1, true) or n:find("enemy", 1, true) or n:find("wave", 1, true) then
-                    table.insert(out, d.Position)
-                    if #out >= 12 then break end
-                end
-            end
-        end
-        return out
-    end
-
-    function R.scout(root, now)
-        if now - R.scoutAt < C.SCOUT_STEP then return end
-        R.scoutAt = now
-        local pts = R.scoutPoints()
-        if #pts == 0 then return end
-        R.scoutI = (R.scoutI % #pts) + 1
-        pcall(function() root.CFrame = CFrame.new(pts[R.scoutI] + Vector3.new(0, 4, 0)) end)
     end
 
     function R.sendRetry()
@@ -2628,7 +2574,6 @@ do
         R.setStatus("fighting")
         R.stage = "fighting"
         R.fightAt = now
-        R.waitingWave = false
         R.noEnemiesAt = nil
         R.sawEnemies = false
         R.bossSeen = false
@@ -2673,48 +2618,6 @@ do
             R.inTransition = false -- Arrive was missed
         end
 
-        ---------------------------------------- wait for the stage / wave to start
-        -- started = PlayEffect "EnemySpawnIntroAnimation", or a fresh "EnemySpawnComet", or enemies found
-        if R.stage == "waitSpawn" then
-            if R.victory then R.stage = "chest"; R.chestStart = now; return end
-            if R.defeat then R.finish(true) return end
-
-            local cometFresh = R.cometSeen()
-            if cometFresh then R.goComet(root, now) end -- leave the SpawnLocation: stand where the enemies spawn
-
-            local started = R.introSeen() or cometFresh
-            if not started and now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
-                started = true -- intro / comet missed / the hub loaded in the middle of a stage: enemies are here
-            end
-
-            if started then
-                if R.stageClear then R.resetStageState() end -- the next stage began: reset the state, then find a target and attack
-                R.goComet(root, now)
-                R.startFighting(now)
-            else
-                -- the next wave never came: the stage is over -> choose the card and go to the next stage
-                if R.waitingWave and now - R.stageAt >= C.WAVE_WAIT then
-                    R.nextStage()
-                    return
-                end
-
-                -- stage start and nothing found: walk to the spawn points to find the enemies
-                if not R.waitingWave and now - R.stageAt >= C.SCOUT_AFTER then
-                    R.scout(root, now)
-                end
-
-                if not R.warnedIntro and now - R.stageAt >= 15 then
-                    R.warnedIntro = true
-                    local net = ReplicatedStorage:FindFirstChild("Network")
-                    local remote = net and net:FindFirstChild("PlayEffect")
-                    warn(("[Seoul Hub] Raid: no EnemySpawnIntroAnimation / EnemySpawnComet after 15s | PlayEffect remote: %s | last PlayEffect: %s"):format(
-                        remote and remote.ClassName or "NOT FOUND",
-                        R.lastEffect and (R.lastEffect .. string.format(" (%.0fs ago)", now - R.lastEffectAt)) or "none received"))
-                end
-                return
-            end
-        end
-
         ---------------------------------------- fighting: find target and attack
         if R.stage == "fighting" then
             if R.victory then
@@ -2748,12 +2651,8 @@ do
                         R.stage = "chest"
                         R.chestStart = now
                     end
-                elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
-                    if R.wallAt > 0 and R.wallAt >= R.fightAt then
-                        R.nextWave(now) -- the gate closed: wave cleared, wait for the next wave to spawn
-                    else
-                        R.nextStage() -- last wave (no gate): stage cleared -> card + next stage
-                    end
+                else
+                    R.nextStage() -- 8 s without enemies in workspace: choose a card + next stage
                 end
             end
             return
