@@ -2056,13 +2056,6 @@ do
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
         bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
-        stageNo = 1,            -- which stage we are in (1, 2, 3, boss stage = 4 / last)
-        stageClear = false,     -- true after the card was chosen: the stage is cleared, the next one is loading
-        isBoss = false,         -- a boss was detected in this stage = Boss Stage
-        statusEl = nil,         -- UI paragraph
-        wallAt = 0,             -- last PlayEffect "WallClose" (the gate closed after a wave: more waves follow)
-        inTransition = false,   -- TeleportTransition_Begin .. _Arrive (the game moves everyone to the next stage)
-        transitionAt = 0,
         introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
         introFrom = 0,          -- an intro only counts for the current stage when it fired after this time
         outAt = nil,            -- since when workspace.Maps.primary is gone
@@ -2091,7 +2084,6 @@ do
         VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
         FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
         INTRO_FALLBACK = 3,     -- waitSpawn: enemies found this long after the stage began = stage started (intro event missed / hub loaded mid-stage)
-        BOSS_STAGE = 4,         -- boss stage = last stage
         INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
@@ -2197,12 +2189,6 @@ do
     function R.onPlayEffect(args)
         R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
         R.lastEffectAt = tick()
-        if args[2] == "WallClose" then R.wallAt = tick() end
-        -- EnemySpawnComet(n, "EnemySpawnComet", nil, Vector3 <- where the enemies appear, 1.35, Color3)
-        if args[2] == "EnemySpawnComet" and typeof(args[4]) == "Vector3" then
-            R.cometPos = args[4]
-            R.cometAt = tick()
-        end
         for i = 1, args.n do
             if R.hasIntro(args[i], 0) then
                 R.introAt = tick()
@@ -2387,11 +2373,6 @@ do
         for _, e in ipairs(list) do
             if isBossName(e.name) then
                 R.bossSeen = true
-                if not R.isBoss then
-                    R.isBoss = true -- a boss was detected: this is the Boss Stage (stage 4 / last stage)
-                    R.setStatus("fighting " .. e.name)
-                    R.notify("Auto Solo Raid", "Boss stage (stage " .. R.stageNo .. ")", "info")
-                end
                 break
             end
         end
@@ -2447,36 +2428,8 @@ do
         return true
     end
 
-    ------------------------------------------------ stage state
-    -- "Stage 2 | fighting" in the Raid tab
-    function R.setStatus(text)
-        local label = R.isBoss and ("Boss Stage (" .. R.stageNo .. ")") or ("Stage " .. R.stageNo)
-        R.statusText = label .. " | " .. text
-        pcall(function()
-            if R.statusEl and R.statusEl.SetDesc then R.statusEl:SetDesc(R.statusText) end
-        end)
-    end
-
-    -- the new stage began (spawn intro seen): forget everything about the previous stage
-    function R.resetStageState()
-        R.stageClear = false
-        R.isBoss = false
-        R.bossSeen = false
-        R.sawEnemies = false
-        R.noEnemiesAt = nil
-        R.warnedNone = false
-        R.warnedIntro = false
-        R.target = nil
-        State.Fight = nil
-        R.wallAt = 0
-        table.clear(R.skipped)
-    end
-
     ------------------------------------------------ raid flow
     function R.begin()
-        R.stageNo = 1
-        R.stageClear = false
-        R.isBoss = false
         R.stage = "waitSpawn"
         R.stageAt = tick()
         R.warnedIntro = false
@@ -2490,7 +2443,6 @@ do
         R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
         R.finishAt = 0
         R.baseline =  R.snapshot()
-        R.setStatus("waiting for the spawn")
     end
 
     -- Entry Raid (once): choose the raid + tier, then ready up
@@ -2515,54 +2467,17 @@ do
     function R.nextStage()
         R.introFrom = tick() -- only an intro AFTER the clear starts the next stage (it can already play while the card is chosen)
         R.voteCard()
-        R.stageClear = true -- Stage Clear = true (card chosen)
-        R.setStatus("cleared, card chosen")
-
-        task.wait(C.CARD_WAIT) -- sleep 5 s
-
+        task.wait(C.CARD_WAIT)
         R.target = nil
         State.Fight = nil
         R.stageAt = tick()
         R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
-
-        R.stageNo += 1 -- stage 1 -> 2 -> 3 ... (TeleportTransition_Begin corrects it with the real number)
-        R.isBoss = false
-        R.stage = "waitSpawn" -- now wait for PlayEffect "EnemySpawnIntroAnimation"
-        R.noEnemiesAt = nil
-        R.sawEnemies = false
-        R.bossSeen = false
-        R.warnedIntro = false
-        R.setStatus("waiting for the spawn")
-    end
-
-    -- A stage has several waves (log: spawn -> kill -> WallClose -> next spawn ~9 s later, 3 waves per stage).
-    -- The gate closing (PlayEffect "WallClose") after the kills means: wave cleared, the stage goes on.
-    -- Only the LAST wave has no WallClose: that one ends the stage (card + Raid_ReadyNextStage).
-    function R.nextWave(now)
-        R.target = nil
-        State.Fight = nil
         R.stage = "waitSpawn"
-        R.stageAt = now
-        R.introFrom = R.wallAt -- the next wave's spawn intro comes after the gate closed
         R.noEnemiesAt = nil
         R.sawEnemies = false
         R.bossSeen = false
         R.warnedIntro = false
-        R.setStatus("wave cleared, waiting for the next wave")
-    end
-
-    -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave, and the enemies
-    -- cannot be targeted for 5 - 14 s after they spawn. Do not wait there: go to the spawn comet position
-    -- (where the enemies appear) as soon as a wave spawns; Auto Raid then engages them from there.
-    function R.goComet(root, now)
-        if not (R.cometPos and root and R.cometAt) then return false end
-        if now - R.cometAt > 30 then return false end
-        if now - (R.cometGoAt or 0) < 3 then return false end
-        if (root.Position - R.cometPos).Magnitude <= 25 then return false end
-        R.cometGoAt = now
-        pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
-        return true
     end
 
     function R.sendRetry()
@@ -2586,7 +2501,6 @@ do
     end
 
     function R.startFighting(now)
-        R.setStatus("fighting")
         R.stage = "fighting"
         R.fightAt = now
         R.noEnemiesAt = nil
@@ -2627,23 +2541,14 @@ do
         end
         if not root then return end
 
-        -- the game is moving everyone to the next stage (TeleportTransition_Begin .. _Arrive): do nothing
-        if R.inTransition then
-            if now - R.transitionAt < 20 then return end
-            R.inTransition = false -- Arrive was missed
-        end
-
         ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation" (stage start)
         if R.stage == "waitSpawn" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
             if R.defeat then R.finish(true) return end
 
             if R.introSeen() then
-                if R.stageClear then R.resetStageState() end -- the next stage began: reset the state, then find a target and attack
-                R.goComet(root, now) -- leave the SpawnLocation: stand where the enemies spawn
                 R.startFighting(now) -- the stage intro played: find the enemies and attack
             elseif now - R.stageAt >= C.INTRO_FALLBACK and #(R.enemies(root.Position, now)) > 0 then
-                if R.stageClear then R.resetStageState() end
                 R.startFighting(now) -- intro event missed / the hub loaded in the middle of a stage: enemies are here
             else
                 if not R.warnedIntro and now - R.stageAt >= 15 then
@@ -2669,8 +2574,7 @@ do
             if R.defeat then R.finish(true) return end
 
             local busy = R.fightStep(root, now)
-            if not busy then R.goComet(root, now) end -- no enemy found yet (still spawning): wait at the spawn point, not at the SpawnLocation
-            local bossStage = R.bossSeen or R.isBoss -- a boss was detected: this is the boss stage (stage 4 / last stage)
+            local bossStage = R.bossSeen -- a boss was detected: this is the boss stage (stage 4)
 
             if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
                 R.warnedNone = true
@@ -2692,11 +2596,7 @@ do
                         R.chestStart = now
                     end
                 elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
-                    if R.wallAt > 0 and R.wallAt >= R.fightAt then
-                        R.nextWave(now) -- the gate closed: wave cleared, wait for the next wave to spawn
-                    else
-                        R.nextStage() -- last wave (no gate): stage cleared -> card + next stage
-                    end
+                    R.nextStage() -- no boss was detected: stage 1 - 3 cleared
                 end
             end
             return
@@ -2782,26 +2682,6 @@ do
         R.onPlayEffect(table.pack(...))
     end)
 
-    -- TeleportTransition_Begin(id, {gamemodeId = "raid", activityId = "curse_city/1/2"}) .. TeleportTransition_Arrive(false)
-    connectNetworkEvent("TeleportTransition_Begin", function(id, info)
-        if type(info) == "table" and info.gamemodeId and info.gamemodeId ~= "raid" then return end
-        R.inTransition = true
-        R.transitionAt = tick()
-
-        -- activityId = "<raid>/<tier>/<stage>": the stage we are moving to ("curse_city/1/2" = stage 2)
-        local act = type(info) == "table" and tostring(info.activityId or "") or ""
-        local parts = {}
-        for part in act:gmatch("[^/]+") do table.insert(parts, part) end
-        local n = parts[3] and tonumber(parts[3])
-        if n and n >= 1 then
-            R.stageNo = n
-            R.setStatus(R.stage == "waitSpawn" and "waiting for the spawn" or "moving to the next stage")
-        end
-    end)
-    connectNetworkEvent("TeleportTransition_Arrive", function()
-        R.inTransition = false
-    end)
-
     -- MatchResults_OutcomeBanner("victory", nil)
     connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
         if not State.AutoSolo then return end
@@ -2835,683 +2715,4 @@ do
     end)
 
     ------------------------------------------------ UI
-    local RaidTab = MainSection:Tab({ Title = "Raid", Icon = "sword", Locked = false })
-
-    RaidTab:Section({ Title = "Lobby", Box = false, Opened = true })
-
-    local RaidDropdown
-    RaidDropdown = RaidTab:Dropdown({
-        Title = "Select Raid",
-        Flag = "RaidChoiceDropdown",
-        Desc = "Selected: None",
-        Values = RAID_OPTIONS,
-        Value = "",
-        Multi = false,
-        Callback = function(option)
-            local display = normalizeList(option)[1]
-            State.RaidChoice = display and RAID_ID_BY_DISPLAY[display] or ""
-            pcall(function()
-                if RaidDropdown and RaidDropdown.SetDesc then
-                    RaidDropdown:SetDesc("Selected: " .. (display or "None"))
-                end
-            end)
-        end
-    })
-
-    RaidTab:Slider({
-        Title = "Select Tier",
-        Flag = "RaidTierSlider",
-        Desc = "Raid tier (1 - 3).",
-        Step = 1,
-        Value = { Min = 1, Max = 3, Default = 1 },
-        Callback = function(value)
-            local n = tonumber(value)
-            if n then State.RaidTier = math.clamp(math.floor(n), 1, 3) end
-        end
-    })
-
-    RaidTab:Button({
-        Title = "Create Lobby",
-        Locked = false,
-        Callback = function()
-            if State.RaidChoice == "" then
-                R.notify("Create Lobby", "Select a raid first.", "ban")
-                return
-            end
-            task.spawn(function()
-                if R.fire("Lobby_SetChosenChallenge", State.RaidChoice, State.RaidTier) then
-                    R.notify("Create Lobby", RAID_DISPLAY[State.RaidChoice] .. " - tier " .. State.RaidTier, "check")
-                end
-            end)
-        end
-    })
-
-    RaidTab:Section({ Title = "Auto", Box = false, Opened = true })
-
-    R.statusEl = RaidTab:Paragraph({
-        Title = "Raid Status",
-        Desc = "Stage 1 | idle",
-    })
-
-    RaidTab:Toggle({
-        Title = "Auto Solo Raid",
-        Flag = "AutoSoloRaidToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoSolo = state
-            R.stage = "idle"
-            R.entered = false
-            R.target = nil
-            R.warnedNoRaid = false
-            State.Fight = nil
-            if state then
-                R.hook()
-                if State.AutoFarm or State.AutoBoss then
-                    R.notify("Auto Solo Raid", "Turn off Auto Farm / Auto Boss while the raid runs.", "info")
-                end
-            end
-        end
-    })
-
-    RaidTab:Toggle({
-        Title = "Auto Retry",
-        Flag = "AutoRepeatRaidToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoRepeat = state
-        end
-    })
-
-    task.spawn(function()
-        while State.Running do
-            task.wait(0.5)
-            if State.AutoSolo then
-                local ok, err = pcall(R.step)
-                if not ok then warn("[Seoul Hub] Raid error: " .. tostring(err)) end
-            end
-        end
-    end)
-end
-
-----------------------------------------------------------------
--- Summon tab
-----------------------------------------------------------------
-local SUMMON_DELAY = 1.5 -- seconds between two pulls (raise it if the server rejects fast pulls)
-
--- banner id (sent to PullFromBanner) <-> dropdown display name
-local BannerOrder = { "alien", "pirate", "ninja", "city", "ant" }
-local BannerDisplay = {
-    alien  = "Blue Planet",
-    pirate = "Pirate Town",
-    ninja  = "Land of Ninjas",
-    city   = "Cursed City",
-    ant    = "Ant",
-}
-local BannerOptions = {}
-local BannerIdByDisplay = {}
-for _, id in ipairs(BannerOrder) do
-    table.insert(BannerOptions, BannerDisplay[id])
-    BannerIdByDisplay[BannerDisplay[id]] = id
-end
-
-State.SummonBanner = ""   -- selected banner id (alien / pirate / ninja / city)
-State.SummonAmount = 10   -- Custom How Many (1 - 10)
-State.AutoSummon = false
-
-local Summon = MainSection:Tab({ Title = "Summon", Icon = "star", Locked = false })
-
-Summon:Section({ Title = "Banner", Box = false, Opened = true })
-
-local BannerDropdown
-BannerDropdown = Summon:Dropdown({
-    Title = "Select Banner",
-    Flag = "SummonBannerDropdown",
-    Desc = "Selected: None",
-    Values = BannerOptions,
-    Value = "",
-    Multi = false,
-    Callback = function(option)
-        local display = normalizeList(option)[1]
-        State.SummonBanner = display and BannerIdByDisplay[display] or ""
-        pcall(function()
-            if BannerDropdown and BannerDropdown.SetDesc then
-                BannerDropdown:SetDesc("Selected: " .. (display or "None"))
-            end
-        end)
-    end
-})
-
-Summon:Slider({
-    Title = "Custom How Many",
-    Flag = "SummonAmountSlider",
-    Desc = "How many summons per pull.",
-    Step = 1,
-    Value = { Min = 1, Max = 10, Default = 10 },
-    Callback = function(value)
-        local n = tonumber(value)
-        if n then
-            State.SummonAmount = math.clamp(math.floor(n), 1, 10)
-        end
-    end
-})
-
-Summon:Section({ Title = "Auto Summon", Box = false, Opened = true })
-
-Summon:Toggle({
-    Title = "Auto Summon",
-    Flag = "AutoSummonToggle",
-    Desc = "Keeps pulling from the selected banner.",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = false,
-    Callback = function(state)
-        State.AutoSummon = state
-        if state and State.SummonBanner == "" then
-            WindUI:Notify({
-                Title = "Auto Summon",
-                Content = "Select a banner first.",
-                Duration = 3,
-                Icon = "ban",
-            })
-        end
-    end
-})
-
--- ReplicatedStorage.Network.PullFromBanner:InvokeServer(bannerId, amount, nil)
-task.spawn(function()
-    while State.Running do
-        task.wait(0.25)
-
-        if State.AutoSummon and State.SummonBanner ~= "" then
-            local remote = waitNetworkRemote("PullFromBanner", 5) -- retries until the remote exists
-            if remote then
-                local banner, amount = State.SummonBanner, State.SummonAmount
-                local ok, err
-                if remote:IsA("RemoteFunction") then
-                    ok, err = pcall(function() return remote:InvokeServer(banner, amount, nil) end)
-                else
-                    ok, err = pcall(function() remote:FireServer(banner, amount, nil) end)
-                end
-
-                if ok then
-                    task.wait(SUMMON_DELAY)
-                else
-                    warn("[Seoul Hub] PullFromBanner failed: " .. tostring(err))
-                    task.wait(3)
-                end
-            end
-        end
-    end
-end)
-
-----------------------------------------------------------------
--- Player tab
-----------------------------------------------------------------
-local Player = Window:Tab({ Title = "Player", Icon = "user", Locked = false })
-
-Player:Section({ Title = "Movement", Box = false, Opened = true })
-
-Player:Input({
-    Title = "Custom Walk Speed",
-    Flag = "CustomWalkSpeed",
-    Value = "30",
-    Type = "Input",
-    Placeholder = "Enter Speed...",
-    Callback = function(input)
-        local parsed = tonumber(input)
-        if parsed then
-            State.WalkSpeed = parsed
-        end
-    end
-})
-
-Player:Toggle({
-    Title = "Walk Speed",
-    Flag = "WalkSpeedToggle",
-    Desc = "Applies custom walk speed.",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = false,
-    Callback = function(state)
-        State.SpeedEnabled = state
-        if state then
-            saveOriginal(getHumanoid())
-        else
-            restoreOriginal()
-        end
-    end
-})
-
-task.spawn(function()
-    while State.Running and task.wait(0.1) do
-        if State.SpeedEnabled then
-            local hum = getHumanoid()
-            if hum then
-                saveOriginal(hum) -- also handles respawns while enabled
-                if hum.WalkSpeed ~= State.WalkSpeed then
-                    hum.WalkSpeed = State.WalkSpeed
-                end
-            end
-        end
-    end
-end)
-
-Player:Section({ Title = "Ability", Box = false, Opened = true })
-
-Player:Toggle({
-    Title = "Infinite Jump",
-    Flag = "InfiniteJumpToggle",
-    Desc = "Allows you to jump endlessly in mid-air.",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = false,
-    Callback = function(state)
-        State.InfiniteJump = state
-    end
-})
-
-table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, processed)
-    if processed then return end
-
-    if State.InfiniteJump and input.KeyCode == Enum.KeyCode.Space then
-        local hum = getHumanoid()
-        if hum then
-            hum:ChangeState(Enum.HumanoidStateType.Jumping)
-        end
-    end
-end))
-
-----------------------------------------------------------------
--- Misc tab
-----------------------------------------------------------------
-local Misc = Window:Tab({ Title = "Misc", Icon = "settings", Locked = false })
-Misc:Section({ Title = "Miscellaneous", Box = false, Opened = true })
-
--- Hide / Show Menu
-Misc:Keybind({
-    Title = "Hide / Show Menu",
-    Value = "K",
-    Callback = function(v)
-        State.ToggleKey = v
-        pcall(function()
-            Window:SetToggleKey(Enum.KeyCode[v] or v)
-        end)
-    end
-})
-
--- Anti AFK (always on)
-table.insert(State.Connections, LocalPlayer.Idled:Connect(function()
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
-        task.wait(0.1)
-        VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
-    end)
-end))
-
--- Auto Rejoin
-Misc:Toggle({
-    Title = "Rejoin",
-    Flag = "AutoRejoinToggle",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = State.AutoRejoin,
-    Callback = function(state)
-        State.AutoRejoin = state
-    end
-})
-
-local function rejoin()
-    if not State.Running or State.Rejoining or not State.AutoRejoin then return end
-    State.Rejoining = true
-
-    -- re-run the script after the teleport (queued only once)
-    queueReload()
-
-    task.wait(2)
-
-    -- try the same server first, then any server
-    local ok = pcall(function()
-        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
-    end)
-    if not ok then
-        pcall(function()
-            TeleportService:Teleport(game.PlaceId, LocalPlayer)
-        end)
-    end
-
-    -- allow another attempt if the teleport did not go through
-    task.wait(15)
-    State.Rejoining = false
-end
-
-local function hasErrorPrompt()
-    local ok, result = pcall(function()
-        local gui = CoreGui:FindFirstChild("RobloxPromptGui")
-        local overlay = gui and gui:FindFirstChild("promptOverlay")
-        return overlay ~= nil and overlay:FindFirstChild("ErrorPrompt") ~= nil
-    end)
-    return ok and result
-end
-
--- Method 1: error prompt appears
-task.spawn(function()
-    local ok, overlay = pcall(function()
-        return CoreGui:WaitForChild("RobloxPromptGui", 10):WaitForChild("promptOverlay", 10)
-    end)
-    if ok and overlay then
-        table.insert(State.Connections, overlay.ChildAdded:Connect(function(child)
-            if child.Name == "ErrorPrompt" then
-                rejoin()
-            end
-        end))
-    end
-end)
-
--- Method 2: GuiService error message
-table.insert(State.Connections, GuiService.ErrorMessageChanged:Connect(function(msg)
-    if msg and msg ~= "" then
-        rejoin()
-    end
-end))
-
--- Method 3: polling backup
-task.spawn(function()
-    while State.Running and task.wait(1) do
-        if State.AutoRejoin and not State.Rejoining and hasErrorPrompt() then
-            rejoin()
-        end
-    end
-end)
-
--- Retry if the teleport itself fails
-table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function()
-    rejoin()
-end))
-
--- Anti Lag
-local SavedProps = setmetatable({}, { __mode = "k" }) -- [instance][property] = original
-local SavedGlobals = {}
-
-local function setProp(inst, prop, value)
-    pcall(function()
-        local props = SavedProps[inst]
-        if not props then
-            props = {}
-            SavedProps[inst] = props
-        end
-        if props[prop] == nil then
-            props[prop] = inst[prop]
-        end
-        inst[prop] = value
-    end)
-end
-
-local function antiLagInstance(inst)
-    if inst:IsA("BasePart") and not inst:IsA("Terrain") then
-        setProp(inst, "Material", Enum.Material.Plastic)
-        setProp(inst, "Reflectance", 0)
-        setProp(inst, "CastShadow", false)
-    elseif inst:IsA("Decal") or inst:IsA("Texture") then
-        setProp(inst, "Transparency", 1)
-    elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
-        or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
-        setProp(inst, "Enabled", false)
-    elseif inst:IsA("Explosion") then
-        setProp(inst, "BlastPressure", 1)
-        setProp(inst, "BlastRadius", 1)
-    elseif inst:IsA("PostEffect") then -- Blur, Bloom, SunRays, ColorCorrection, DepthOfField
-        setProp(inst, "Enabled", false)
-    elseif inst:IsA("Atmosphere") then
-        setProp(inst, "Density", 0)
-    end
-end
-
-local function applyGlobals()
-    pcall(function()
-        SavedGlobals.GlobalShadows = Lighting.GlobalShadows
-        SavedGlobals.FogEnd = Lighting.FogEnd
-        SavedGlobals.Quality = settings().Rendering.QualityLevel
-
-        Lighting.GlobalShadows = false
-        Lighting.FogEnd = 9e9
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-
-        if Terrain then
-            SavedGlobals.WaveSize = Terrain.WaterWaveSize
-            SavedGlobals.WaveSpeed = Terrain.WaterWaveSpeed
-            SavedGlobals.WaterReflectance = Terrain.WaterReflectance
-            SavedGlobals.WaterTransparency = Terrain.WaterTransparency
-
-            Terrain.WaterWaveSize = 0
-            Terrain.WaterWaveSpeed = 0
-            Terrain.WaterReflectance = 0
-            Terrain.WaterTransparency = 0
-        end
-    end)
-end
-
-local function restoreGlobals()
-    pcall(function()
-        if SavedGlobals.GlobalShadows ~= nil then Lighting.GlobalShadows = SavedGlobals.GlobalShadows end
-        if SavedGlobals.FogEnd ~= nil then Lighting.FogEnd = SavedGlobals.FogEnd end
-        if SavedGlobals.Quality ~= nil then settings().Rendering.QualityLevel = SavedGlobals.Quality end
-        if Terrain and SavedGlobals.WaveSize ~= nil then
-            Terrain.WaterWaveSize = SavedGlobals.WaveSize
-            Terrain.WaterWaveSpeed = SavedGlobals.WaveSpeed
-            Terrain.WaterReflectance = SavedGlobals.WaterReflectance
-            Terrain.WaterTransparency = SavedGlobals.WaterTransparency
-        end
-        table.clear(SavedGlobals)
-    end)
-end
-
-local function restoreAntiLag()
-    for inst, props in pairs(SavedProps) do
-        for prop, value in pairs(props) do
-            pcall(function() inst[prop] = value end)
-        end
-    end
-    table.clear(SavedProps)
-    restoreGlobals()
-end
-
-local function setAntiLag(on)
-    if State.AntiLag == on then return end
-    State.AntiLag = on
-
-    if not on then
-        restoreAntiLag()
-        return
-    end
-
-    applyGlobals()
-
-    task.spawn(function()
-        local count = 0
-        for _, root in ipairs({ workspace, Lighting }) do
-            for _, inst in ipairs(root:GetDescendants()) do
-                if not State.AntiLag or not State.Running then return end
-                antiLagInstance(inst)
-                count += 1
-                if count % 400 == 0 then task.wait() end -- avoid freezing
-            end
-        end
-    end)
-end
-
--- apply to anything that spawns later
-table.insert(State.Connections, workspace.DescendantAdded:Connect(function(inst)
-    if State.AntiLag then
-        antiLagInstance(inst)
-    end
-end))
-
-RestoreAllGraphics = function()
-    State.AntiLag = false
-    restoreAntiLag()
-end
-
-Misc:Toggle({
-    Title = "Boost FPS",
-    Flag = "AntiLagToggle",
-    Icon = "circle-check-big",
-    Type = "Checkbox",
-    Value = false,
-    Callback = function(state)
-        setAntiLag(state)
-    end
-})
-
-----------------------------------------------------------------
--- Config
-----------------------------------------------------------------
-Misc:Section({ Title = "Config", Box = false, Opened = true })
-
-local BasePath = "WindUI/Seoul Hub/config/"
-local AutoLoadPath = BasePath .. "autoload.txt"
-
-if not isfolder(BasePath) then
-    makefolder(BasePath)
-end
-
-local function GetConfig()
-    local files = {}
-    if listfiles then
-        for _, file in ipairs(listfiles(BasePath)) do
-            local name = file:match("[/\\]([^/\\]+)$") or file
-            if name:match("%.json$") then
-                table.insert(files, (name:gsub("%.json$", "")))
-            end
-        end
-    end
-    return files
-end
-
-local ConfigManager = Window.ConfigManager
-
-Misc:Input({
-    Title = "Config Name",
-    Value = "",
-    Type = "Input",
-    Placeholder = "Config Name...",
-    Callback = function(input)
-        State.ConfigName = input
-    end
-})
-
-local ConfigSelect = Misc:Dropdown({
-    Title = "Select Config",
-    Values = GetConfig(),
-    Value = "",
-    Callback = function(option)
-        State.SelectedConfig = option
-    end
-})
-
-local function refreshConfigs()
-    pcall(function()
-        ConfigSelect:Refresh(GetConfig())
-    end)
-end
-
-Misc:Button({
-    Title = "Save Config",
-    Desc = "Save current settings to the inputted name.",
-    Locked = false,
-    Callback = function()
-        local nameToSave = (State.ConfigName ~= "" and State.ConfigName) or State.SelectedConfig
-        if nameToSave and nameToSave ~= "" then
-            local currentConfig = ConfigManager:CreateConfig(nameToSave)
-            currentConfig:Save()
-            refreshConfigs()
-            WindUI:Notify({ Title = "Config Saved", Content = "Updated: " .. nameToSave, Duration = 3, Icon = "file-check" })
-        else
-            WindUI:Notify({ Title = "Error", Content = "Please enter or select a config name.", Duration = 3, Icon = "ban" })
-        end
-    end
-})
-
-Misc:Button({
-    Title = "Load Config",
-    Desc = "Load settings from the selected config.",
-    Locked = false,
-    Callback = function()
-        if not State.SelectedConfig or State.SelectedConfig == "" then
-            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
-            return
-        end
-
-        local currentConfig = ConfigManager:CreateConfig(State.SelectedConfig)
-        currentConfig:Load()
-        WindUI:Notify({ Title = "Loaded", Content = "Config loaded: " .. State.SelectedConfig, Duration = 3, Icon = "file-check" })
-    end
-})
-
-Misc:Button({
-    Title = "Set Auto Load",
-    Desc = "Automatically load this config on script startup.",
-    Locked = false,
-    Callback = function()
-        if not State.SelectedConfig or State.SelectedConfig == "" then
-            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
-            return
-        end
-
-        if writefile then
-            writefile(AutoLoadPath, State.SelectedConfig)
-            WindUI:Notify({ Title = "Auto Load Set", Content = "'" .. State.SelectedConfig .. "' will load on startup.", Duration = 3, Icon = "check" })
-        end
-    end
-})
-
-Misc:Button({
-    Title = "Delete Config",
-    Desc = "Permanently remove the config file.",
-    Locked = false,
-    Callback = function()
-        if not State.SelectedConfig or State.SelectedConfig == "" then
-            WindUI:Notify({ Title = "Error", Content = "You must select a config first!", Duration = 3, Icon = "ban" })
-            return
-        end
-
-        local currentConfig = ConfigManager:CreateConfig(State.SelectedConfig)
-        currentConfig:Delete()
-
-        if isfile and isfile(AutoLoadPath) and readfile(AutoLoadPath) == State.SelectedConfig then
-            delfile(AutoLoadPath)
-        end
-
-        WindUI:Notify({ Title = "Deleted", Content = "Removed configuration file.", Duration = 3, Icon = "trash-2" })
-
-        State.SelectedConfig = ""
-        refreshConfigs()
-        pcall(function()
-            if ConfigSelect.Select then
-                ConfigSelect:Select("")
-            elseif ConfigSelect.SetValue then
-                ConfigSelect:SetValue("")
-            end
-        end)
-    end
-})
-
--- Auto load on startup (runs last, so every element already exists)
-task.spawn(function()
-    if isfile and isfile(AutoLoadPath) then
-        local autoConfigName = readfile(AutoLoadPath)
-        if autoConfigName and autoConfigName ~= "" then
-            local currentConfig = ConfigManager:CreateConfig(autoConfigName)
-            local success = pcall(function() currentConfig:Load() end)
-
-            if success then
-                State.SelectedConfig = autoConfigName
-                WindUI:Notify({ Title = "Auto-Loaded", Content = "Automatically loaded config: " .. autoConfigName, Duration = 3, Icon = "zap" })
-            end
-        end
-    end
-end)
+    local RaidTab = MainSection:Tab({ Title = "Rai
