@@ -2081,8 +2081,8 @@ do
     local CARD_KEY = {}
     for _, id in ipairs(CARDS) do CARD_KEY[id:gsub("_", "")] = id end
 
-    local RAID_ORDER = { "marines", "curse_city" }
-    local RAID_DISPLAY = { marines = "Marines", curse_city = "Curse City" }
+    local RAID_ORDER = { "marines", "fire_clan", "curse_city" }
+    local RAID_DISPLAY = { marines = "Marines", fire_clan = "Fire Clan", curse_city = "Curse City" }
     local RAID_OPTIONS, RAID_ID_BY_DISPLAY = {}, {}
     for _, id in ipairs(RAID_ORDER) do
         table.insert(RAID_OPTIONS, RAID_DISPLAY[id])
