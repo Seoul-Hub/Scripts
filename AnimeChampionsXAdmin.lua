@@ -2043,14 +2043,8 @@ AutoTab:Toggle({
 })
 
 ----------------------------------------------------------------
--- Raid tab   (v3: stage = mobs, "in the raid" = primary.SpawnLocation exists)
---
--- HOW TO USE: in your script, replace the whole old Raid block
---     from   "-- Raid tab"  /  do  local R = {
---     to its closing   end   (just before "-- Summon tab")
--- with everything in this file.
+-- Raid tab
 ----------------------------------------------------------------
--- Everything lives inside this do-block and in the table R, so it adds almost no top-level locals.
 do
     local R = {
         -- idle -> waitSpawn -> fighting -> (card + next stage) -> waitSpawn -> ... -> chest -> completed
@@ -2744,12 +2738,13 @@ end
 local SUMMON_DELAY = 1.5 -- seconds between two pulls (raise it if the server rejects fast pulls)
 
 -- banner id (sent to PullFromBanner) <-> dropdown display name
-local BannerOrder = { "alien", "pirate", "ninja", "city" }
+local BannerOrder = { "alien", "pirate", "ninja", "city", "ant" }
 local BannerDisplay = {
     alien  = "Blue Planet",
     pirate = "Pirate Town",
     ninja  = "Land of Ninjas",
     city   = "Cursed City",
+    ant    = "Ant",
 }
 local BannerOptions = {}
 local BannerIdByDisplay = {}
