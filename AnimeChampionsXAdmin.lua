@@ -2102,7 +2102,7 @@ do
     }
     local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
 
-    local CARDS = { "quickcast", "overload", "finisher", "elemental_fury", "killer_instinct", "second_wind", "no_respite", "grievous_wounds", "double_dose", "hold_the_line", "mend" }
+    local CARDS = { "quickcast", "overload", "finisher", "elemental_fury", "killer_instinct", "second_wind", "no_respite", "grievous_wounds", "double_dose", "hold_the_line", "mend", "triage" }
     local CARD_KEY = {}
     for _, id in ipairs(CARDS) do CARD_KEY[(id:gsub("_", ""))] = id end
 
