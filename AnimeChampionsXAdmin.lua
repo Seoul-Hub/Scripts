@@ -2238,6 +2238,30 @@ do
         R.fire("Raid_VoteCard", card)
     end
 
+    ----------------------------------------------------------------
+    -- A) paste above R.rankOf
+    ----------------------------------------------------------------
+    function R.ecsModels()
+        local out = {}
+        if not (Mods.Ready or loadMods(1)) then return out end
+        pcall(function()
+            for _, m in Mods.Query do
+                if typeof(m) == "Instance" and m:IsA("Model") then table.insert(out, m) end
+            end
+        end)
+        return out
+    end
+
+    -- everything that exists right now: whatever spawns AFTER the snapshot is an enemy of the new stage
+    function R.snapshot()
+        local set = snapshotEnemies() -- enemies root (+ one folder level)
+        for _, child in ipairs(workspace:GetChildren()) do
+            if child:IsA("Model") then set[child] = true end
+        end
+        for _, m in ipairs(R.ecsModels()) do set[m] = true end
+        return set
+    end
+    
     ------------------------------------------------ enemies
     -- attack order (lower = first), the same order as Auto Boss:
     --   0 coffins (Fire Clan)   1 marine_phone   2 marine_lieutenant   3 Snake Ninja (before the other enemies)
@@ -2250,27 +2274,37 @@ do
         return 4
     end
 
+    ----------------------------------------------------------------
+    -- B) replacement for R.enemies
+    ----------------------------------------------------------------
     -- living enemies + bosses, sorted by rank then distance.  Second result: an enemy is alive but skipped for now
     -- Marines = pirate enemies / marine_captain / phone, Fire Clan = ninja enemies / snake_ninja / coffins,
     -- Curse City = city enemies (incl. Veil Vessels) / curse_king.
+    -- Besides the known names, EVERY model of the game's ECS that was not there when the stage began counts,
+    -- so enemies are found wherever they spawn and whatever they are called.
     function R.enemies(fromPos, now)
         local rootInst = getEnemiesRoot()
         local realFolder = rootInst ~= workspace
         local found, seen = {}, {}
         local anySkipped = false
 
-        local function consider(inst)
+        local function consider(inst, fromEcs)
             if not inst or seen[inst] or not inst:IsA("Model") then return end
-            seen[inst] = true
             if Players:GetPlayerFromCharacter(inst) then return end
             if not isAlive(inst) then return end
 
             local name = inst.Name
             local known = KnownEnemyNames[name] or isBossName(name) or isCoffinName(name) or (PRIORITY_ENEMIES[name] ~= nil)
             if not known then
-                if not realFolder and R.baseline[inst] then return end
-                if entityOfModel(inst) == nil then return end
+                if fromEcs then
+                    if R.baseline[inst] then return end -- was already there when the stage began (pets, allies ...)
+                else
+                    if not realFolder and R.baseline[inst] then return end
+                    if entityOfModel(inst) == nil then return end
+                end
             end
+
+            seen[inst] = true
 
             local s = R.skipped[inst]
             if s and now - s < SKIP_TIME then
@@ -2300,6 +2334,8 @@ do
         if veil then
             for _, child in ipairs(veil:GetChildren()) do consider(child) end
         end
+        -- any new enemy known by the game, wherever it lives
+        for _, m in ipairs(R.ecsModels()) do consider(m, true) end
 
         table.sort(found, function(a, b)
             if a.rank ~= b.rank then return a.rank < b.rank end
@@ -2383,7 +2419,7 @@ do
         R.voteCount = 0
         R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
         R.finishAt = 0
-        R.baseline = snapshotEnemies()
+        R.baseline =  R.snapshot()
     end
 
     -- Entry Raid (once): choose the raid + tier, then ready up
@@ -2411,6 +2447,7 @@ do
         R.target = nil
         State.Fight = nil
         R.stageAt = tick()
+        R.baseline = R.snapshot()
         R.fire("Raid_ReadyNextStage")
         R.stage = "waitSpawn"
         R.noEnemiesAt = nil
@@ -2444,6 +2481,7 @@ do
         R.noEnemiesAt = nil
         R.sawEnemies = false
         R.bossSeen = false
+        R.warnedNone = false
     end
 
     function R.step()
@@ -2504,6 +2542,11 @@ do
 
             local busy = R.fightStep(root, now)
             local bossStage = R.bossSeen -- a boss was detected: this is the boss stage (stage 4)
+
+            if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
+                R.warnedNone = true
+                R.notify("Auto Solo Raid", "Waiting for enemies...", "info")
+            end
 
             if busy then
                 R.sawEnemies = true
