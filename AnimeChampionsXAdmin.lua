@@ -2013,7 +2013,6 @@ BossDropdown = AutoTab:Dropdown({
 AutoTab:Toggle({
     Title = "Auto Boss",
     Flag = "AutoBossToggle",
-    Desc = "Overworld: enters the gate. Boss place: fights, claims drops, opens the chest, clicks the reward popup, then returns to the overworld.",
     Icon = "circle-check-big",
     Type = "Checkbox",
     Value = false,
@@ -2679,7 +2678,6 @@ do
 
     RaidTab:Button({
         Title = "Create Lobby",
-        Desc = "Sets the selected raid and tier (Lobby_SetChosenChallenge).",
         Locked = false,
         Callback = function()
             if State.RaidChoice == "" then
@@ -2699,7 +2697,6 @@ do
     RaidTab:Toggle({
         Title = "Auto Solo Raid",
         Flag = "AutoSoloRaidToggle",
-        Desc = "Not in a raid: Entry Raid once. In the raid: enemies -> card -> next stage, boss stage, chests.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
@@ -2720,9 +2717,8 @@ do
     })
 
     RaidTab:Toggle({
-        Title = "Auto Repeat",
+        Title = "Auto Retry",
         Flag = "AutoRepeatRaidToggle",
-        Desc = "After the raid is complete, votes \"retry\".",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
