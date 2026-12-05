@@ -2056,6 +2056,9 @@ do
         openedEvent = false,    -- MatchResults_Open
         rewardShown = false,    -- ResourcesGet_Show("chest:...")
         bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
+        wallAt = 0,             -- last PlayEffect "WallClose" (the gate closed after a wave: more waves follow)
+        inTransition = false,   -- TeleportTransition_Begin .. _Arrive (the game moves everyone to the next stage)
+        transitionAt = 0,
         introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
         introFrom = 0,          -- an intro only counts for the current stage when it fired after this time
         outAt = nil,            -- since when workspace.Maps.primary is gone
@@ -2189,6 +2192,7 @@ do
     function R.onPlayEffect(args)
         R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
         R.lastEffectAt = tick()
+        if args[2] == "WallClose" then R.wallAt = tick() end
         for i = 1, args.n do
             if R.hasIntro(args[i], 0) then
                 R.introAt = tick()
@@ -2480,6 +2484,21 @@ do
         R.warnedIntro = false
     end
 
+    -- A stage has several waves (log: spawn -> kill -> WallClose -> next spawn ~9 s later, 3 waves per stage).
+    -- The gate closing (PlayEffect "WallClose") after the kills means: wave cleared, the stage goes on.
+    -- Only the LAST wave has no WallClose: that one ends the stage (card + Raid_ReadyNextStage).
+    function R.nextWave(now)
+        R.target = nil
+        State.Fight = nil
+        R.stage = "waitSpawn"
+        R.stageAt = now
+        R.introFrom = R.wallAt -- the next wave's spawn intro comes after the gate closed
+        R.noEnemiesAt = nil
+        R.sawEnemies = false
+        R.bossSeen = false
+        R.warnedIntro = false
+    end
+
     function R.sendRetry()
         R.lastVote = tick()
         R.voteCount += 1
@@ -2541,6 +2560,12 @@ do
         end
         if not root then return end
 
+        -- the game is moving everyone to the next stage (TeleportTransition_Begin .. _Arrive): do nothing
+        if R.inTransition then
+            if now - R.transitionAt < 20 then return end
+            R.inTransition = false -- Arrive was missed
+        end
+
         ---------------------------------------- wait for PlayEffect "EnemySpawnIntroAnimation" (stage start)
         if R.stage == "waitSpawn" then
             if R.victory then R.stage = "chest"; R.chestStart = now; return end
@@ -2596,7 +2621,11 @@ do
                         R.chestStart = now
                     end
                 elseif R.sawEnemies or now - R.fightAt >= C.NO_SEEN_TIMEOUT then
-                    R.nextStage() -- no boss was detected: stage 1 - 3 cleared
+                    if R.wallAt > 0 and R.wallAt >= R.fightAt then
+                        R.nextWave(now) -- the gate closed: wave cleared, wait for the next wave to spawn
+                    else
+                        R.nextStage() -- last wave (no gate): stage cleared -> card + next stage
+                    end
                 end
             end
             return
@@ -2680,6 +2709,16 @@ do
     -- Fires when the enemies of a stage spawn (also the boss, e.g. curse_king): waitSpawn -> fighting.
     connectNetworkEvent("PlayEffect", function(...)
         R.onPlayEffect(table.pack(...))
+    end)
+
+    -- TeleportTransition_Begin(id, {gamemodeId = "raid", activityId = "curse_city/1/2"}) .. TeleportTransition_Arrive(false)
+    connectNetworkEvent("TeleportTransition_Begin", function(id, info)
+        if type(info) == "table" and info.gamemodeId and info.gamemodeId ~= "raid" then return end
+        R.inTransition = true
+        R.transitionAt = tick()
+    end)
+    connectNetworkEvent("TeleportTransition_Arrive", function()
+        R.inTransition = false
     end)
 
     -- MatchResults_OutcomeBanner("victory", nil)
