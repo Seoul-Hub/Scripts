@@ -413,6 +413,7 @@ local MAP_DATA = {
     } },
     { id = "ant", display = "Ant Invasion", enemies = {
         { "worker_ant", "Worker Ant" },
+        { "queen_ant", "Ant Queen" },
         { "spitter_ant", "Ant Spitter" },
         { "soldier_ant", "Soldier Ant" },
         { "spitter_ant_awakened", "Ant Spitter (Awakened)" },
@@ -1238,9 +1239,14 @@ end)
 local BOSS_LOBBY_PLACE = 78266264678775  -- enter the gate here (ChallengeBoss)
 local BOSS_FIGHT_PLACE = 79755351995296  -- boss fight happens here (gate step is skipped)
 
--- kind -> priority:  tool = 1 (enemy tools), enemy = 2 (regular map enemies), boss2 = 3, boss = 4 (main boss)
-local BOSS_PRIORITY = { tool = 1, boss2 = 3, boss = 4 }
+-- kind -> priority:  tool = 1 (enemy tools), enemy = 2 (regular map enemies), boss2 = 3,
+--                    egg = 4 (ant_egg, attacked before the main boss), boss = 5 (main boss)
+-- kind "ignore" is never registered and never targeted (ant_egg_sac)
+local BOSS_PRIORITY = { tool = 1, boss2 = 3, egg = 4, boss = 5 }
 local REGULAR_ENEMY_PRIORITY = 2
+
+-- models that must never be targeted or counted (excluded from every scan)
+local BossIgnoreNames = { ant_egg_sac = true }
 
 local BOSS_MAPS = {
     { id = "alien", display = "Blue Planet", targets = {
@@ -1261,14 +1267,22 @@ local BOSS_MAPS = {
     { id = "city", display = "Curse City", targets = {
         { "curse_king", "Curse King", "boss" },
     } },
-    { id = "ant", display = "Ant Invasion", targets = {} }, -- next update
+    { id = "ant", display = "Ant Invasion", targets = {
+        { "king_ant", "Ant King", "boss" },
+        { "ant_egg", "Ant Egg", "egg" },
+        { "ant_egg_sac", "Ant Egg", "ignore" },
+    } },
 }
 
 local BossMapById, BossInfo = {}, {}     -- BossInfo[modelName] = { map, name, display, kind, prio }
 for _, m in ipairs(BOSS_MAPS) do
     BossMapById[m.id] = m
     for _, t in ipairs(m.targets) do
-        BossInfo[t[1]] = { map = m.id, name = t[1], display = t[2], kind = t[3], prio = BOSS_PRIORITY[t[3]] }
+        if t[3] == "ignore" then
+            BossIgnoreNames[t[1]] = true
+        else
+            BossInfo[t[1]] = { map = m.id, name = t[1], display = t[2], kind = t[3], prio = BOSS_PRIORITY[t[3]] }
+        end
     end
 end
 
@@ -1367,6 +1381,7 @@ local function pickBossPack(fromPos)
 
     local items, seen = {}, {}
     local function add(model, prio, name)
+        if BossIgnoreNames[model.Name] then return end -- ant_egg_sac: never a target
         local bexp = State.Blacklist[model]
         if seen[model] or not isAlive(model) or (bexp and tick() < bexp) then return end
         local pos = getInstancePos(model)
@@ -1754,7 +1769,7 @@ local function bossStep()
         if game.PlaceId == BOSS_LOBBY_PLACE then
             if State.BossMap == "" then return end -- the toggle already warned: "Select a map first."
             local m = BossMapById[State.BossMap]
-            if not m or #m.targets == 0 then return end -- Ant Invasion: next update
+            if not m or #m.targets == 0 then return end
             if now - Boss.enterAt < GATE_COOLDOWN then return end
             Boss.enterAt = now
             enterBossGate(State.BossMap)
@@ -1959,9 +1974,7 @@ MapDropdown = AutoTab:Dropdown({
         -- Auto Farm already running: travel to the newly selected map
         if State.AutoFarm and State.BossMap ~= "" then State.NeedTravel = true end
 
-        if State.BossMap == "ant" then
-            WindUI:Notify({ Title = "Select Map", Content = "Ant Invasion: next update.", Duration = 3, Icon = "info" })
-        elseif State.BossMap == "champion_city" then
+        if State.BossMap == "champion_city" then
             WindUI:Notify({ Title = "Select Map", Content = "Champion City is the home base: no enemies or boss.", Duration = 3, Icon = "info" })
         end
     end
