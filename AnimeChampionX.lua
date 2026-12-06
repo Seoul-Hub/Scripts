@@ -1,7 +1,7 @@
 local GameName = "Anime Champions X [NEW]"
 local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionsXAdmin.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionX.lua"
 
 -- Add all your Lobby and Dungeon Place IDs to this list
 local ALLOWED_PLACES = {
