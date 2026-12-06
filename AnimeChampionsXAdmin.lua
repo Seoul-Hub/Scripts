@@ -1,22 +1,12 @@
 local GameName = "Anime Champions X [NEW]"
 local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
 
--- Raw URL of THIS script. Needed so the hub reloads itself after a teleport
--- (entering a boss gate, auto rejoin). Leave the placeholder to disable that.
 local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionsXAdmin.lua"
 
 -- Add all your Lobby and Dungeon Place IDs to this list
 local ALLOWED_PLACES = {
-    [78266264678775] = true, --Anime Champions X [NEW]
-    [79755351995296] = true, --Boss 1
-}
-
--- The overworld / lobby: ChallengeBoss ONLY works here ("You can only start this in the Overworld")
-local LOBBY_PLACE = 78266264678775
-
--- Places where the boss fight happens (everywhere else = lobby -> enter the gate)
-local BOSS_PLACES = {
-    [79755351995296] = true, --Boss 1
+    [78266264678775] = true, --Anime Champions X
+    [79755351995296] = true, --Boss Place
 }
 
 if not ALLOWED_PLACES[game.PlaceId] then
@@ -40,11 +30,11 @@ local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
-local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local Terrain = workspace:FindFirstChildOfClass("Terrain")
 
 local LocalPlayer = Players.LocalPlayer
-local Terrain = workspace:FindFirstChildOfClass("Terrain")
 
 ----------------------------------------------------------------
 -- State
@@ -60,23 +50,8 @@ local State = {
 
     -- Auto Farm
     AutoFarm = false,
-    TargetNames = {},   -- [internalName] = true  (alien1, alien2, ...)
-    TypeOrder = {},     -- selected internal names, in dropdown order (rotation list)
-    TypeCursor = 1,     -- which type to try next
-    LastTypeIdx = 1,    -- index (in TypeOrder) of the type currently being fought
-    Fight = nil,        -- active fight data, nil = mobs defeated / ready for next target
-    Skipped = setmetatable({}, { __mode = "k" }), -- [model] = tick() when it had no prompt
-
-    -- Auto Boss
-    AutoBoss = false,
-    BossMap = "",       -- internal map id: alien / pirate / ninja / city
-    Boss = {
-        stage = "idle", -- idle -> fighting -> chest -> opening -> completed
-        enterAt = 0,
-        idleSince = 0,
-        lastId = nil,   -- boss id of the last fight (from workspace.<id>_boss)
-        lastModel = nil,
-    },
+    NeedTravel = false,
+    BossMap = "",
 
     -- Auto Rejoin
     AutoRejoin = false,
@@ -293,7 +268,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v3.2",
+    Title = "v3.3",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -375,7 +350,7 @@ Home:Paragraph({
 
 Home:Paragraph({
     Title = "Features",
-    Desc = "• Auto Farm (enemy list follows the map you are in)\n• Auto Boss (returns to the overworld after each boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
+    Desc = "• Auto Farm (pack / army based: one teleport + one engage per pack)\n• Auto Boss (priority: Enemy Tools > Regular Enemies > Boss 2 > Main Boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
 })
 
 Home:Paragraph({
@@ -394,175 +369,96 @@ Home:Button({
 })
 
 ----------------------------------------------------------------
--- Maps + enemy data
+-- Enemy database
 ----------------------------------------------------------------
--- workspace.Maps.<id>.Waypoints.spawn decides which map you are standing in
--- (city = Curse City: workspace.Maps.city.Waypoints.WorldSpawn)
-local MapDisplay = {
-    alien  = "Blue Planet",
-    pirate = "Pirate Town",
-    ninja  = "Land of Ninjas",
-    city   = "Curse City",
-}
-local MapOrder = { "alien", "pirate", "ninja", "city" }
-
--- { dropdown display name, workspace model name }  -> add new enemies here per map
-local MapEnemies = {
-    alien = {
-        { "Alien Recruit", "alien_recruit" },
-        { "Alien Gunner",  "alien1" },
-        { "Alien Warrior", "alien2" },
-        { "Alien Brute",   "alien3" },
-    },
-    pirate = {
-        { "Marine Grunt",      "marine_grunt" },
-        { "Marine Medic",      "marine_medic" },
-        { "Marine Rifleman",   "marine_rifleman" },
-        { "Marine Cannoneer",  "marine_cannoneer" },
-        { "Marine Officer",    "marine_officer" },
-    },
-    ninja  = {
-        { "Fire Kunoichi",      "fire_kunoichi" },
-        { "Fire Shinobi",       "fire_shinobi" },
-        { "Fire Jonin",         "fire_jonin" },
-        { "Lightning Kunoichi", "lightning_kunoichi" },
-        { "Lightning Shinobi",  "lightning_shinob" },
-        { "Lightning Jonin",    "lightning_jonin" },
-        { "Sand Kunoichi",      "nature_kunoichi" },
-        { "Sand Shinobi",       "nature_shinobi" },
-        { "Sand Jonin",         "nature_jonin" },
-        { "Water Kunoichi",     "water_kunoichi" },
-        { "Water Shinobi",      "water_shinobi" },
-        { "Water Jonin",        "water_jonin" },
-    },
-    city   = {
-        { "Bound Spirit",    "bound_spirit" },
-        { "Cursed Spirit",   "cursed_spirit" },
-        { "Vessel",          "vessel" },
-        { "Weeping Bud",     "weeping_bud" },
-        { "Malformed Curse", "malformed_curse" },
-        { "Spirit User",     "spirit_user" },
-        -- these three live in workspace.Maps.city.Enemies.VeilVessels (see getVeilFolder)
-        { "Veil Vessel 1",   "veil_vessel_1" },
-        { "Veil Vessel 2",   "veil_vessel_2" },
-        { "Veil Vessel 3",   "veil_vessel_3" },
-    },
+local MAP_DATA = {
+    { id = "champion_city", display = "Champion City", enemies = {} }, -- home base, no enemies
+    { id = "alien", display = "Blue Planet", enemies = {
+        { "alien_recruit", "Alien Recruit" },
+        { "alien1", "Alien Gunner" },
+        { "alien2", "Alien Warrior" },
+        { "alien3", "Alien Brute" },
+    } },
+    { id = "pirate", display = "Pirate Town", enemies = {
+        { "marine_grunt", "Marine Grunt" },
+        { "marine_medic", "Marine Medic" },
+        { "marine_rifleman", "Marine Rifleman" },
+        { "marine_cannoneer", "Marine Cannoneer" },
+        { "marine_officer", "Marine Officer" },
+    } },
+    { id = "ninja", display = "Land of Ninjas", enemies = {
+        { "fire_kunoichi", "Fire Kunoichi" },
+        { "fire_shinobi", "Fire Shinobi" },
+        { "fire_jonin", "Fire Jonin" },
+        { "lightning_kunoichi", "Lightning Kunoichi" },
+        { "lightning_shinobi", "Lightning Shinobi" },
+        { "lightning_jonin", "Lightning Jonin" },
+        { "nature_kunoichi", "Sand Kunoichi" },
+        { "nature_shinobi", "Sand Shinobi" },
+        { "nature_jonin", "Sand Jonin" },
+        { "water_kunoichi", "Water Kunoichi" },
+        { "water_shinobi", "Water Shinobi" },
+        { "water_jonin", "Water Jonin" },
+    } },
+    { id = "city", display = "Curse City", enemies = {
+        { "bound_spirit", "Bound Spirit" },
+        { "cursed_spirit", "Cursed Spirit" },
+        { "vessel", "Vessel" },
+        { "weeping_bud", "Weeping Bud" },
+        { "malformed_curse", "Malformed Curse" },
+        { "spirit_user", "Spirit User" },
+        { "veil_vessel_1", "Veil Vessel 1" },
+        { "veil_vessel_2", "Veil Vessel 2" },
+        { "veil_vessel_3", "Veil Vessel 3" },
+    } },
+    { id = "ant", display = "Ant Invasion", enemies = {
+        { "worker_ant", "Worker Ant" },
+        { "spitter_ant", "Ant Spitter" },
+        { "soldier_ant", "Soldier Ant" },
+        { "spitter_ant_awakened", "Ant Spitter (Awakened)" },
+        { "soldier_ant_awakened", "Soldier Ant (Awakened)" },
+        { "guard_ant", "Royal Guard" },
+    } },
 }
 
--- Boss map dropdown: display name <-> internal id
-local BossMapOptions = {}
-local BossIdByDisplay = {}
-for _, id in ipairs(MapOrder) do
-    table.insert(BossMapOptions, MapDisplay[id])
-    BossIdByDisplay[MapDisplay[id]] = id
-end
-
--- flat list { display, internal, mapId } (rotation order = map order, then list order)
-local AllEnemyList = {}
-local KnownEnemyNames = {}
-for _, mapId in ipairs(MapOrder) do
-    for _, e in ipairs(MapEnemies[mapId]) do
-        table.insert(AllEnemyList, { e[1], e[2], mapId })
-        KnownEnemyNames[e[2]] = true
-    end
-end
-
--- Not in the Select Enemies list, but still a known mob (counts as an unselected enemy nearby)
-KnownEnemyNames["marine_lieutenant"] = true
-
--- Which map is the player standing in? = the map with the closest point.
--- Every point under workspace.Maps.<id>.Waypoints counts (spawn, WorldSpawn, camps, ...), not only
--- the spawn: a big map (like the ninja map) can have its farm areas much closer to another map's spawn.
-local SPAWN_NAMES = { "spawn", "WorldSpawn" }
-
--- every point of one map: spawns first, then every part / attachment inside Waypoints
-local function getMapPoints(map)
-    local points = {}
-    local waypoints = map and map:FindFirstChild("Waypoints")
-    if not waypoints then return points end
-
-    local seen = {}
-    local function add(inst)
-        if inst and not seen[inst] then
-            seen[inst] = true
-            local pos = getInstancePos(inst)
-            if pos then table.insert(points, pos) end
-        end
-    end
-
-    for _, name in ipairs(SPAWN_NAMES) do
-        add(waypoints:FindFirstChild(name))
-    end
-    add(waypoints) -- a Part / Model used directly as the waypoints holder
-    for _, d in ipairs(waypoints:GetDescendants()) do
-        if d:IsA("BasePart") or d:IsA("Attachment") then add(d) end
-    end
-    return points
-end
-
-local function detectMap()
-    local ok, result = pcall(function()
-        local maps = workspace:FindFirstChild("Maps")
-        local char = LocalPlayer.Character
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not (maps and root) then return nil end
-
-        local best, bestDist
-        for _, mapId in ipairs(MapOrder) do
-            for _, pos in ipairs(getMapPoints(maps:FindFirstChild(mapId))) do
-                local dist = (pos - root.Position).Magnitude
-                if not bestDist or dist < bestDist then
-                    best, bestDist = mapId, dist
-                end
-            end
-        end
-        return best
-    end)
-    return ok and result or nil
-end
-
-----------------------------------------------------------------
--- Auto Farm: logic
-----------------------------------------------------------------
-local ENGAGE_TIMEOUT = 45     -- safety: give up on a fight after this many seconds
-local TELEPORT_MIN_DIST = 5   -- don't re-teleport when already this close
-local DROP_WAIT = 3           -- after a kill, wait this long for AwardDrops before moving on
-local DROP_SETTLE = 0.8       -- after the last AwardDrops, wait this long for more drops
-local KILL_GRACE = 8          -- after a kill, don't wait longer than this for the target to die
-local SKIP_TIME = 10          -- seconds to ignore an enemy that could not be attacked
-local TELEPORT_SLEEP = 0.5    -- sleep after teleporting, before the attack order
-local NEAR_RADIUS = 5         -- studs: an unselected enemy this close to the target makes us skip it
-local ENGAGE_SLEEP = 0.8      -- sleep after teleporting, before looking for the remote and engaging
-
--- Targets that are attacked even when an unselected enemy stands within NEAR_RADIUS studs
--- (Alien Brute, Jonin, Malformed Curse). Every other selected enemy is skipped in that case.
-local IGNORE_NEARBY = {
-    alien3 = true,           -- Alien Brute
-    fire_jonin = true,       -- Jonin (all four)
-    lightning_jonin = true,
-    nature_jonin = true,
-    water_jonin = true,
-    malformed_curse = true,  -- Malformed Curse (Curse City)
+-- Strong enemies: a pack that contains one of these (unselected) is skipped entirely
+local STRONG = {
+    alien3 = true, marine_medic = true,
+    fire_jonin = true, lightning_jonin = true, nature_jonin = true, water_jonin = true,
+    malformed_curse = true, spitter_ant_awakened = true, soldier_ant_awakened = true, guard_ant = true,
 }
 
--- Where the enemies live: "Enemies" folder -> workspace:GetChildren()[70] (if it is a Folder) -> workspace itself
-local function getEnemiesRoot()
-    local byName = workspace:FindFirstChild("Enemies")
-    if byName then return byName end
+local KILL_TIMEOUT = 90       -- seconds to wait for one pack to die
+local KILL_GRACE = 0.15       -- after a kill event, wait at most this long for the pack's remaining kills, then move on
+local DROP_TIMEOUT = 20       -- seconds to wait for drops to clear
 
-    local byIndex = workspace:GetChildren()[70]
-    if byIndex and byIndex:IsA("Folder") then return byIndex end
-
-    return workspace
+local EnemyById, EnemyMap, MapById, DisplayToId = {}, {}, {}, {}
+for _, map in ipairs(MAP_DATA) do
+    MapById[map.id] = map
+    for _, e in ipairs(map.enemies) do
+        EnemyById[e[1]] = e[2]
+        EnemyMap[e[1]] = map.id
+        DisplayToId[e[2]] = e[1]
+    end
 end
 
--- Curse City: the Veil Vessels are not in the normal enemies root,
--- they live in workspace.Maps.city.Enemies.VeilVessels
-local function getVeilFolder()
-    local maps = workspace:FindFirstChild("Maps")
-    local city = maps and maps:FindFirstChild("city")
-    local enemies = city and city:FindFirstChild("Enemies")
-    return enemies and enemies:FindFirstChild("VeilVessels")
+local function dbg(tag, ...)
+    local parts = table.pack(...)
+    for i = 1, parts.n do parts[i] = tostring(parts[i]) end
+    print(("[Seoul Hub][%s] %s"):format(tag, table.concat(parts, " ")))
+end
+
+State.CurrentMap = nil          -- detected map id
+State.SelectedIds = {}          -- [internalId] = true
+State.Blacklist = {}            -- [model] = expiry tick (kept for cleanup compatibility)
+State.PackBlacklist = {}        -- [packKey] = expiry tick
+
+local Enemies = {}              -- [Model] = internalId (live registry, event driven)
+local EnemyDropdown             -- set below
+
+local function getRoot()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
 end
 
 local function isAlive(model)
@@ -572,130 +468,219 @@ local function isAlive(model)
     return true
 end
 
-local function isSkipped(model)
-    local t = State.Skipped[model]
-    if not t then return false end
-    if tick() - t > SKIP_TIME then
-        State.Skipped[model] = nil
-        return false
+----------------------------------------------------------------
+-- Dropdown helpers
+----------------------------------------------------------------
+function currentEnemyOptions()
+    -- always the enemy list of the map chosen in "Select Map" ({} until a map is selected)
+    local out = {}
+    local map = State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]
+    if map then
+        for _, e in ipairs(map.enemies) do table.insert(out, e[2]) end
     end
-    return true
+    return out
 end
 
--- Collect selected enemies (checks the root and one level of sub folders), sorted by distance
-local function collectEnemies(fromPos)
-    local root = getEnemiesRoot()
-    local found = {}
-
-    local function consider(inst)
-        if State.TargetNames[inst.Name] and inst:IsA("Model") and isAlive(inst) and not isSkipped(inst) then
-            local ok, pivot = pcall(function() return inst:GetPivot() end)
-            if ok then
-                table.insert(found, {
-                    model = inst,
-                    name = inst.Name,
-                    pos = pivot.Position,
-                    dist = (pivot.Position - fromPos).Magnitude,
-                })
-            end
+local function selectedDisplayList()
+    local out = {}
+    for _, m in ipairs(MAP_DATA) do
+        for _, e in ipairs(m.enemies) do
+            if State.SelectedIds[e[1]] then table.insert(out, e[2]) end
         end
     end
-
-    for _, child in ipairs(root:GetChildren()) do
-        consider(child)
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do
-                consider(sub)
-            end
-        end
-    end
-
-    -- Curse City: veil_vessel_1 / 2 / 3
-    local veil = getVeilFolder()
-    if veil then
-        for _, child in ipairs(veil:GetChildren()) do
-            consider(child)
-        end
-    end
-
-    table.sort(found, function(a, b) return a.dist < b.dist end)
-    return found
+    return out
 end
 
--- Collect living enemies that are NOT selected (e.g. an Alien Brute standing next to the targets).
--- If the enemies live in a real folder, every non-player Model there counts.
--- If the script had to fall back to the whole workspace, only known enemy names count.
-local function collectForeign()
-    local root = getEnemiesRoot()
-    local strict = (root == workspace)
-    local found = {}
-
-    local function consider(inst)
-        if not inst:IsA("Model") then return end
-        if State.TargetNames[inst.Name] then return end
-        if Players:GetPlayerFromCharacter(inst) then return end
-        if strict and not KnownEnemyNames[inst.Name] then return end
-        if not isAlive(inst) then return end
-
-        local ok, pivot = pcall(function() return inst:GetPivot() end)
-        if ok then
-            table.insert(found, { model = inst, name = inst.Name, pos = pivot.Position })
-        end
-    end
-
-    for _, child in ipairs(root:GetChildren()) do
-        consider(child)
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do
-                consider(sub)
-            end
-        end
-    end
-
-    -- Curse City: unselected Veil Vessels also count as nearby enemies
-    local veil = getVeilFolder()
-    if veil then
-        for _, child in ipairs(veil:GetChildren()) do
-            if KnownEnemyNames[child.Name] then consider(child) end
-        end
-    end
-    return found
+function describeEnemies()
+    local mapName = (State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]) and MapById[State.BossMap].display or "None"
+    local sel = selectedDisplayList()
+    return ("Map: %s\nSelected Enemies: %s"):format(mapName, #sel > 0 and table.concat(sel, ", ") or "None")
 end
 
--- true when an unselected enemy stands within NEAR_RADIUS studs (flat distance) of the target
-local function hasForeignNearby(targetPos, foreign)
-    for _, f in ipairs(foreign) do
-        local dx, dz = f.pos.X - targetPos.X, f.pos.Z - targetPos.Z
-        if math.sqrt(dx * dx + dz * dz) <= NEAR_RADIUS then
-            return true, f.name
+local function updateDesc()
+    pcall(function()
+        if EnemyDropdown and EnemyDropdown.SetDesc then
+            EnemyDropdown:SetDesc(describeEnemies())
         end
-    end
-    return false
+    end)
 end
 
--- Picks the next target: rotates through the selected enemy types, closest enemy of that type first.
--- Enemies with an unselected enemy next to them are skipped, and so are types without a usable enemy.
-local function pickTarget(enemies, foreign)
-    local order = State.TypeOrder
-    local count = #order
-    if count == 0 then return nil end
+function setEnemySelection(list)
+    State.SelectedIds = {}
+    for _, display in ipairs(list) do
+        local id = DisplayToId[display]
+        if id then
+            State.SelectedIds[id] = true
+            dbg("Select", "picked", display, "(" .. id .. ")")
+        else
+            dbg("Select", "unknown display name ignored:", display)
+        end
+    end
+    dbg("Select", "selection now:", table.concat(selectedDisplayList(), ", "))
+    updateDesc()
+end
 
-    for i = 0, count - 1 do
-        local idx = ((State.TypeCursor - 1 + i) % count) + 1
-        local name = order[idx]
-        for _, e in ipairs(enemies) do -- already sorted by distance
-            if e.name == name and (IGNORE_NEARBY[e.name] or not hasForeignNearby(e.pos, foreign)) then
-                State.LastTypeIdx = idx
-                return e
-            end
+local function refreshDropdown()
+    local values = currentEnemyOptions()
+    dbg("Map", "populating dropdown with", #values, "enemies")
+    pcall(function()
+        if EnemyDropdown and EnemyDropdown.Refresh then EnemyDropdown:Refresh(values) end
+    end)
+    -- keep only selections that exist in the new list
+    local valid = {}
+    for _, v in ipairs(values) do valid[DisplayToId[v]] = true end
+    for id in pairs(State.SelectedIds) do
+        if not valid[id] then
+            State.SelectedIds[id] = nil
+            dbg("Select", "dropped (not in this map):", id)
+        end
+    end
+    pcall(function()
+        if EnemyDropdown and EnemyDropdown.Select then EnemyDropdown:Select(selectedDisplayList()) end
+    end)
+    updateDesc()
+end
+
+----------------------------------------------------------------
+-- Enemy tracking (fast start: cached map + priority scans + budgeted full scan)
+----------------------------------------------------------------
+local ID_ATTRS = { "EnemyId", "EnemyID", "Id", "ID", "Type", "Name" }
+local PRIORITY_CONTAINERS = { "Enemies", "Enemy", "Mobs", "Monsters", "NPCs", "Entities", "Packs" }
+local CACHE_FILE = "Seoul Hub/lastmap.txt"
+
+local NameCache = {}   -- [lowerName] = internalId | false  (each distinct name is resolved once)
+local MapCounts = {}   -- [mapId] = live enemy count (maintained incrementally)
+
+local function idFromName(n)
+    local cached = NameCache[n]
+    if cached ~= nil then return cached end
+    local id = EnemyById[n] and n or false
+    if not id then
+        local best
+        for eid in pairs(EnemyById) do
+            if n:sub(1, #eid) == eid and (not best or #eid > #best) then best = eid end
+        end
+        id = best or false
+    end
+    NameCache[n] = id
+    return id
+end
+
+local function resolveEnemyId(model)
+    local id = idFromName(model.Name:lower())
+    if id then return id end
+    local attrs = model:GetAttributes()
+    if next(attrs) then
+        for _, a in ipairs(ID_ATTRS) do
+            local v = attrs[a]
+            if type(v) == "string" and EnemyById[v:lower()] then return v:lower() end
         end
     end
     return nil
 end
 
--- Game modules: the game's own click = EngagePack:FireServer(serverEntityOfPack)
--- Loaded with WaitForChild + retries: right after a teleport (boss place) the modules are not
--- replicated yet, and a single failed require used to leave Auto Boss / Auto Farm unable to attack.
+local function saveMapCache(mapId)
+    getgenv().SeoulLastMap = mapId -- survives re-execution after teleports
+    pcall(function()
+        if writefile then writefile(CACHE_FILE, mapId) end
+    end)
+end
+
+local function loadMapCache()
+    local m = getgenv().SeoulLastMap
+    if not m then
+        pcall(function()
+            if isfile and isfile(CACHE_FILE) then m = readfile(CACHE_FILE) end
+        end)
+    end
+    return MapById[m or ""] and m or nil
+end
+
+local function setMap(mapId, source)
+    if mapId == State.CurrentMap then return end
+    State.CurrentMap = mapId
+    dbg("Map", "map set to", MapById[mapId].display, "(" .. mapId .. ") via", source)
+    if source ~= "cache" then saveMapCache(mapId) end
+    -- the enemy dropdown follows the "Select Map" dropdown now, not the detected map
+end
+
+local function tryRegister(inst)
+    local cls = inst.ClassName
+    if cls ~= "Model" and cls ~= "Actor" then return end
+    if Enemies[inst] then return end
+    local id = resolveEnemyId(inst)
+    if not id then return end
+    if Players:GetPlayerFromCharacter(inst) then return end
+
+    Enemies[inst] = id
+    local m = EnemyMap[id]
+    MapCounts[m] = (MapCounts[m] or 0) + 1
+    dbg("Detect", "spawned", inst.Name, "->", EnemyById[id], "(" .. id .. ")")
+
+    if m ~= State.CurrentMap and MapCounts[m] > (MapCounts[State.CurrentMap] or 0) then
+        setMap(m, "enemy detection")
+    end
+end
+
+local function unregister(inst)
+    local id = Enemies[inst]
+    if not id then return end
+    dbg("Detect", "despawned", inst.Name)
+    Enemies[inst] = nil
+    State.Blacklist[inst] = nil
+    local m = EnemyMap[id]
+    MapCounts[m] = math.max((MapCounts[m] or 1) - 1, 0)
+end
+
+local function countEnemies()
+    local c = 0
+    for _ in pairs(Enemies) do c += 1 end
+    return c
+end
+
+-- Called once, AFTER the dropdown exists
+function startEnemyTracking()
+    table.insert(State.Connections, workspace.DescendantAdded:Connect(tryRegister))
+    table.insert(State.Connections, workspace.DescendantRemoving:Connect(unregister))
+
+    local cached = loadMapCache()
+    if cached then
+        dbg("Map", "provisional map from cache:", MapById[cached].display)
+        setMap(cached, "cache")
+    end
+
+    task.spawn(function()
+        for _, name in ipairs(PRIORITY_CONTAINERS) do
+            local c = workspace:FindFirstChild(name)
+            if c then
+                for _, inst in ipairs(c:GetDescendants()) do tryRegister(inst) end
+                dbg("Detect", "priority scan:", name, "| tracked:", countEnemies())
+            end
+        end
+
+        for _, child in ipairs(workspace:GetChildren()) do
+            tryRegister(child)
+            for _, inst in ipairs(child:GetChildren()) do tryRegister(inst) end
+        end
+        dbg("Detect", "shallow scan done | tracked:", countEnemies())
+
+        local t0 = os.clock()
+        for _, inst in ipairs(workspace:GetDescendants()) do
+            tryRegister(inst)
+            if os.clock() - t0 > 0.004 then
+                task.wait()
+                t0 = os.clock()
+                if not State.Running then return end
+            end
+        end
+        dbg("Detect", "full scan done | tracked:", countEnemies())
+    end)
+end
+
+----------------------------------------------------------------
+-- Engage method (same as the working script)
+-- The game's own click = EngagePack:FireServer(serverEntityOfPack)
+----------------------------------------------------------------
 local Mods = { Ready = false }
 
 local function loadMods(timeout)
@@ -728,13 +713,16 @@ local function loadMods(timeout)
 end
 
 loadMods(3)
-if not Mods.Ready then
+if Mods.Ready then
+    dbg("ECS", "game modules loaded")
+else
     warn("[Seoul Hub] Game modules not ready yet, retrying in the background...")
     task.spawn(function()
         while State.Running and not Mods.Ready do
             loadMods(5)
             if not Mods.Ready then task.wait(2) end
         end
+        if Mods.Ready then dbg("ECS", "game modules loaded (after retry)") end
     end)
 end
 
@@ -756,24 +744,16 @@ local function entityOfModel(model)
     return ok and result or nil
 end
 
--- workspace model -> pack (the game's own grouping of mobs standing together)
-local function packOfModel(model)
-    local entity = entityOfModel(model)
-    if not entity then return nil end
-    local ok, result = pcall(function() return Mods.Packs.packOf(entity) end)
-    return ok and result or nil
-end
-
 -- Sends the same remote the game's own click sends (retries while the remote / entity is not ready yet)
 local function engagePack(pack)
     if not pack then return false end
 
     local remote = waitNetworkRemote("EngagePack", 3)
     if not remote then
+        dbg("Engage", "EngagePack remote not found")
         return false
     end
 
-    -- the server entity can take a moment to replicate: retry a few times
     local id
     for _ = 1, 4 do
         local ok, result = pcall(function() return Mods.Replicator:get_server_entity(pack) end)
@@ -781,15 +761,19 @@ local function engagePack(pack)
             id = result
             break
         end
-        task.wait(0.3)
+        task.wait(0.01)
     end
-    if not id then return false end
+    if not id then
+        dbg("Engage", "get_server_entity returned nothing")
+        return false
+    end
 
     if remote:IsA("RemoteFunction") then
         task.spawn(function() pcall(function() remote:InvokeServer(id) end) end)
     else
         remote:FireServer(id)
     end
+    dbg("Engage", "EngagePack sent, server entity", id)
     return true
 end
 
@@ -808,12 +792,10 @@ local function firePrompts(model)
     return fired
 end
 
--- Attack once: EngagePack on the enemy's pack, then on the entity itself (bosses are often
--- not part of a pack), prompts only if both are impossible
+-- Attack once: EngagePack on the enemy's pack, then on the entity itself, prompts only as last resort
 local function attackEnemy(model)
     local entity = entityOfModel(model)
-    if not entity then
-    else
+    if entity then
         local okPack, pack = pcall(function() return Mods.Packs.packOf(entity) end)
         if okPack and pack and engagePack(pack) then
             return true
@@ -821,343 +803,724 @@ local function attackEnemy(model)
         if engagePack(entity) then
             return true
         end
+    else
+        dbg("Engage", "no ECS entity for", model.Name)
     end
     return firePrompts(model)
 end
 
 local ENGAGE_RETRY_TIME = 12   -- keep trying to find the remote / pack and engage for this many seconds
-local REENGAGE_INTERVAL = 8    -- no kill yet: send the attack order again every N seconds
-
--- Retries the attack order until it was sent (remote found, pack / entity replicated) or the time is up
-local function engageWithRetry(model, timeout)
-    local deadline = tick() + (timeout or ENGAGE_RETRY_TIME)
-    repeat
-        if not State.Running or not isAlive(model) then return false end
-        if attackEnemy(model) then return true end
-        task.wait(0.5)
-    until tick() >= deadline
-    return false
-end
+local REENGAGE_INTERVAL = 1    -- no kill yet: send the attack order again every N seconds
+local TELEPORT_SLEEP = 0     -- sleep after teleporting
+local ENGAGE_SLEEP = 0       -- sleep before looking for the remote and engaging
 
 ----------------------------------------------------------------
--- Kill / drop events
+-- Packs / Armies (1 - 4 enemies sharing the same pack)
+-- Mods.Packs.packOf(entity) -> pack. Members that share it are one army:
+-- one teleport + one EngagePack for the whole army.
 ----------------------------------------------------------------
-local Claimed = {} -- [dropId] = true (never claim the same id twice)
 
-local function claimDrops(drops)
-    local remote = getNetworkRemote("ClaimDrop")
-    if not remote or type(drops) ~= "table" then return false end
-
-    local any = false
-    for _, drop in pairs(drops) do
-        if type(drop) == "table" and type(drop.id) == "string" and not Claimed[drop.id] then
-            Claimed[drop.id] = true
-            pcall(function() remote:FireServer(drop.id) end)
-            any = true
+-- ONE pass over the ECS query: [model] = entity (cheaper than searching the query once per enemy)
+local function buildEntityMap()
+    local map = {}
+    if not (Mods.Ready or loadMods(1)) then return map end
+    pcall(function()
+        for entity, m in Mods.Query do
+            if typeof(m) == "Instance" then map[m] = entity end
         end
-    end
-    return any
+    end)
+    return map
 end
 
--- KillXP_Gained: a kill happened. Start listening for the drops of this fight.
-connectNetworkEvent("KillXP_Gained", function()
-    local fight = State.Fight
-    if not fight then return end
-
-    fight.killed = true
-    fight.killAt = tick()
-    fight.dropsSinceKill = false
-
-    -- drops that arrived slightly before the kill event
-    if fight.pending then
-        local pending = fight.pending
-        fight.pending = nil
-        if claimDrops(pending) then
-            fight.dropsSinceKill = true
-            fight.lastDropAt = tick()
-        end
-    end
-end)
-
--- AwardDrops: args = (dropsTable, position). Each drop has an id -> ClaimDrop:FireServer(id)
--- Boss fights (fight.isBoss) claim right away, a boss can drop before / without a KillXP event.
-connectNetworkEvent("AwardDrops", function(drops)
-    local fight = State.Fight
-    if not fight or type(drops) ~= "table" then return end
-
-    if fight.killed or fight.isBoss then
-        if claimDrops(drops) then
-            fight.dropsSinceKill = true
-            fight.lastDropAt = tick()
-        end
-    else
-        fight.pending = fight.pending or {}
-        for _, drop in pairs(drops) do
-            table.insert(fight.pending, drop)
-        end
-    end
-end)
-
--- true when the kill was seen, all drops were claimed and the target is gone
-local function fightFinished(fight)
-    if not fight.killed then return false end
-
-    local now = tick()
-    local settled
-    if fight.dropsSinceKill then
-        settled = now - fight.lastDropAt >= DROP_SETTLE
-    else
-        settled = now - fight.killAt >= DROP_WAIT
-    end
-    if not settled then return false end
-
-    return (not isAlive(fight.model)) or (now - fight.killAt >= KILL_GRACE)
-end
-
-local function endFight()
-    -- next enemy type in the rotation
-    local count = #State.TypeOrder
-    if count > 0 then
-        State.TypeCursor = (State.LastTypeIdx % count) + 1
-    else
-        State.TypeCursor = 1
-    end
-    State.Fight = nil -- mobs defeated -> mobs list is rebuilt on the next step
-end
-
-local function farmStep()
-    local char = LocalPlayer.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root then return end
-
-    -- fighting: wait for kill -> drops -> claimed
-    local fight = State.Fight
-    if fight then
-        if fightFinished(fight) or tick() - fight.start > ENGAGE_TIMEOUT then
-            endFight()
-        else
-            -- no kill yet: the first attack order may have been ignored, send it again now and then
-            if not fight.killed and isAlive(fight.model)
-                and tick() - (fight.lastAttack or fight.start) >= REENGAGE_INTERVAL then
-                fight.lastAttack = tick()
-                attackEnemy(fight.model)
-            end
-            return
-        end
-    end
-
-    -- refresh active mobs, closest first
-    local enemies = collectEnemies(root.Position)
-    if #enemies == 0 then return end
-
-    -- unselected enemies (e.g. Alien Brute) are used to skip armies that contain them
-    local foreign = collectForeign()
-
-    local target = pickTarget(enemies, foreign)
-    if not target then return end
-
-    -- teleport to the target, then sleep before attacking
-    local teleported = false
-    if target.dist > TELEPORT_MIN_DIST then
-        teleported = true
-        root.CFrame = target.model:GetPivot() + Vector3.new(0, 3, 0)
-        task.wait(TELEPORT_SLEEP)
-
-        -- things move while we sleep: re-check the target and its surroundings
-        if not isAlive(target.model) then return end
-        local okP, pivot = pcall(function() return target.model:GetPivot() end)
-        if okP and not IGNORE_NEARBY[target.name] and hasForeignNearby(pivot.Position, collectForeign()) then
-            State.Skipped[target.model] = tick()
-            return
-        end
-    end
-
-    -- create the fight first so the kill / drop events are never missed
-    State.Fight = {
-        model = target.model,
-        name = target.name,
-        start = tick(),
-        killed = false,
-        killAt = 0,
-        lastDropAt = 0,
-        dropsSinceKill = false,
-        pending = nil,
-    }
-
-    -- sleep after the teleport, then look for the remote and engage
-    if teleported then task.wait(ENGAGE_SLEEP) end
-
-    -- attack: retry until the remote is found and the order is sent
-    if engageWithRetry(target.model, ENGAGE_RETRY_TIME) then
-        local f = State.Fight
-        if f and f.model == target.model then
-            f.lastAttack = tick()
-            f.start = tick() -- the fight timeout starts once we are engaged
-        end
-    else
-        if State.Fight and State.Fight.model == target.model then
-            State.Fight = nil
-        end
-        State.Skipped[target.model] = tick()
-        warn("[Seoul Hub] Could not engage " .. target.name .. " (remote / pack not found), skipping it for a while")
-    end
-end
-
-table.insert(State.Connections, LocalPlayer.CharacterAdded:Connect(function()
-    -- keep the fight data while a boss run is in progress
-    if not (State.AutoBoss and State.Boss.stage ~= "idle") then
-        State.Fight = nil
-    end
-end))
-
-task.spawn(function()
-    while State.Running do
-        task.wait(0.25)
-        -- Auto Boss has priority, both share State.Fight so they never run together
-        if State.AutoFarm and not State.AutoBoss and not State.AutoSolo and #State.TypeOrder > 0 then
-            local ok, err = pcall(farmStep)
-            if not ok then warn("[Seoul Hub] AutoFarm error: " .. tostring(err)) end
-        end
-    end
-end)
-
-----------------------------------------------------------------
--- Auto Boss: logic
-----------------------------------------------------------------
-local GATE_COOLDOWN = 12      -- seconds between ChallengeBoss calls (teleport takes a moment)
-local IDLE_REENTER = 25       -- boss place, no boss found for this long -> back to the overworld
-local BOSS_TIMEOUT = 300      -- give up on a boss fight after this many seconds
-local BOSS_REENGAGE = 30      -- re-send the attack order every N seconds while the boss is alive
-local CHEST_WAIT = 40         -- seconds to wait for the chest after the victory banner
-local CHEST_GRACE = 6         -- no chest model after this long but we have an id -> open it by id anyway
-local OPEN_RETRY = 3          -- seconds between OpenChest attempts
-local OPEN_MAX_TRIES = 4      -- OpenChest attempts before giving up
-local CLICK_INTERVAL = 0.4    -- seconds between clicks on the reward popup
-local CLICK_MAX = 10          -- clicks before giving up on MatchResults_Open
-local INTRO_FALLBACK = 12     -- boss place: wait this long for EnemySpawnIntroAnimation, then go to the boss anyway
-local ADD_REENGAGE = 4        -- seconds between attack orders on a mob that spawned during the boss fight
-local ADD_TIMEOUT = 40        -- give up on one spawned mob after this many seconds
-local ADD_SEEN_GRACE = 3      -- a new model needs an ECS entity within this many seconds to count as an enemy
-local PRIORITY_TIMEOUT = 90   -- priority mobs (marine_phone, marine_lieutenant) are chased longer than normal spawned mobs
-
--- Boss model in workspace per map (alien -> alien_boss, pirate -> marine_captain "Marine Captain")
-local BossModelByMap = {
-    alien  = "alien_boss",
-    pirate = "marine_captain",
-    ninja  = "snake_ninja",
-    city   = "curse_king",
-}
-
--- Display names (notifications)
-local BossDisplayByModel = {
-    alien_boss     = "Alien Boss",
-    marine_captain = "Marine Captain",
-    snake_ninja    = "Snake Ninja",
-    curse_king     = "Curse King",
-}
-local BossModelNames, BossMapByModel = {}, {}
-for mapId, modelName in pairs(BossModelByMap) do
-    BossModelNames[modelName] = true
-    BossMapByModel[modelName] = mapId
-end
-
-local function isBossName(name)
-    return BossModelNames[name] == true or name:match("_boss$") ~= nil
-end
-
--- IMPORTANT mobs: attacked before everything else during a boss fight, even before the boss itself.
--- The number is the order (1 = first): marine_phone, then marine_lieutenant, then the other mobs.
-local PRIORITY_ENEMIES = {
-    marine_phone      = 1,
-    marine_lieutenant = 2,
-}
-
--- Snake Ninja (workspace.snake_ninja): the fire / lightning / nature / water coffins spawn as enemies
--- during the fight. Order while fighting Snake Ninja:  1) coffins   2) the boss   3) the other enemies
-local SNAKE_NINJA = "snake_ninja"
-local SNAKE_NINJA_ENEMIES_BEFORE_BOSS = false -- true = ninja-map enemies are killed before the boss (coffins stay first)
-
-local function isCoffinName(name)
-    return name:lower():find("coffin", 1, true) ~= nil -- fire_coffin, lightning_coffin, nature_coffin, water_coffin
-end
-
--- attack order of the mobs spawned during a boss fight (lower = first)
-local function priorityRank(name)
-    if isCoffinName(name) then return 0 end
-    return PRIORITY_ENEMIES[name] or math.huge
-end
-
-local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
-
-local function isUuid(s)
-    return type(s) == "string" and s:match(UUID_PATTERN) ~= nil
-end
-
--- Where to click when no "tap / click / continue" element is found (fraction of the screen).
--- Bottom-center, away from the middle of the screen. Change it if you want another spot.
-local CLICK_FALLBACK = Vector2.new(0.5, 0.92)
-
--- Looks for a visible "Tap anywhere / Click to continue" style label (or a button) and returns it
-local function findTapElement()
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then return nil end
-
-    for _, d in ipairs(pg:GetDescendants()) do
-        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.AbsoluteSize.X > 0 then
-            local t = tostring(d.Text):lower()
-            if t:find("tap") or t:find("click") or t:find("continue") then
-                -- every parent must be visible / enabled too
-                local shown, p = true, d.Parent
-                while p and p ~= pg do
-                    if (p:IsA("GuiObject") and not p.Visible) or (p:IsA("LayerCollector") and not p.Enabled) then
-                        shown = false
-                        break
-                    end
-                    p = p.Parent
-                end
-                if shown then return d end
-            end
+-- direct match first, then "entity model is a child / parent of this model"
+local EntityCache = setmetatable({}, { __mode = "k" }) -- [model] = entity (the slow parent/child search runs once per model)
+local function resolveEntity(model, emap)
+    local e = emap[model]
+    if e then return e end
+    local cached = EntityCache[model]
+    if cached then return cached end
+    for m, entity in pairs(emap) do
+        local ok, rel = pcall(function() return m:IsDescendantOf(model) or model:IsDescendantOf(m) end)
+        if ok and rel then
+            EntityCache[model] = entity
+            return entity
         end
     end
     return nil
 end
 
--- Clicks the "tap anywhere" element if there is one, otherwise a spot near the bottom of the screen
--- (never the middle of the screen)
-local function clickAnywhere()
-    local x, y
-    local el = findTapElement()
-
-    if el then
-        local inset = GuiService:GetGuiInset()
-        x = el.AbsolutePosition.X + el.AbsoluteSize.X / 2
-        y = el.AbsolutePosition.Y + el.AbsoluteSize.Y / 2 + inset.Y
-
-        if el:IsA("TextButton") and firesignal then
-            pcall(function() firesignal(el.MouseButton1Click) end)
-            pcall(function() firesignal(el.Activated) end)
-        end
-    else
-        local cam = workspace.CurrentCamera
-        local size = cam and cam.ViewportSize or Vector2.new(800, 600)
-        x, y = size.X * CLICK_FALLBACK.X, size.Y * CLICK_FALLBACK.Y
+-- blacklist every member of a pack (by model too, so a dead pack whose entity is gone is never re-picked)
+local function blacklistPack(group, seconds)
+    State.PackBlacklist[group.key] = tick() + seconds
+    for _, m in ipairs(group.members) do
+        State.Blacklist[m.model] = tick() + seconds
     end
-
-    pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait(0.05)
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-    end)
-    pcall(function()
-        VirtualInputManager:SendTouchEvent(1, 0, x, y)
-        task.wait(0.05)
-        VirtualInputManager:SendTouchEvent(1, 2, x, y)
-    end)
 end
 
--- Every UUID the server sends us through a RemoteEvent while a boss run is active
--- (this is how we can learn where the chest id comes from)
-local SeenIds = {}       -- { id, src (event name), path (where inside the args), at, count }
+local function safePackOf(entity)
+    if not (entity and Mods.Ready) then return nil end
+    local ok, pack = pcall(function() return Mods.Packs.packOf(entity) end)
+    if ok and pack then return pack end
+    return nil
+end
+
+-- items: { { model = Model, pos = Vector3, ... } }  ->  list of packs { key, pack, members, dist, nearest }
+-- Members sharing the same packId end up in the same pack; an enemy with no pack is a pack of one.
+local function groupPacks(items, fromPos)
+    local emap = buildEntityMap()
+    local byKey, list = {}, {}
+
+    for _, it in ipairs(items) do
+        local pack = safePackOf(resolveEntity(it.model, emap))
+        local key = pack or it.model
+        local g = byKey[key]
+        if not g then
+            g = { key = key, pack = pack, members = {} }
+            byKey[key] = g
+            table.insert(list, g)
+        end
+        table.insert(g.members, it)
+
+        local d = (it.pos - fromPos).Magnitude
+        if not g.dist or d < g.dist then
+            g.dist = d
+            g.nearest = it
+        end
+    end
+    return list
+end
+
+local function anyAlive(members)
+    for _, m in ipairs(members) do
+        if isAlive(m.model) then return true end
+    end
+    return false
+end
+
+local function packBlocked(key, now)
+    local exp = State.PackBlacklist[key]
+    return exp ~= nil and now < exp
+end
+
+local function cleanPackBlacklist(now)
+    for k, exp in pairs(State.PackBlacklist) do
+        if now >= exp then State.PackBlacklist[k] = nil end
+    end
+end
+
+-- ONE teleport per pack: onto its nearest member
+local function teleportToPack(hrp, group)
+    local model = group.nearest.model
+    local okPivot, pivot = pcall(function() return model:GetPivot() end)
+    hrp.CFrame = okPivot and pivot or CFrame.new(group.nearest.pos)
+end
+
+-- ONE engage per pack: EngagePack:FireServer(packServerId). Falls back to member-by-member only if the pack is unknown.
+local function engageGroup(group)
+    if group.pack and engagePack(group.pack) then
+        return true
+    end
+    for _, m in ipairs(group.members) do
+        if isAlive(m.model) and attackEnemy(m.model) then
+            return true
+        end
+    end
+    return false
+end
+
+local function engageGroupWithRetry(group, timeout)
+    local deadline = tick() + (timeout or ENGAGE_RETRY_TIME)
+    repeat
+        if not State.Running or not anyAlive(group.members) then return false end
+        if engageGroup(group) then return true end
+        task.wait(0.01)
+    until tick() >= deadline
+    return false
+end
+
+local function engagePackGroup(group)
+    task.wait(ENGAGE_SLEEP)
+    dbg("Farm", "engaging pack of", #group.members, "enemies")
+    local ok = engageGroupWithRetry(group, ENGAGE_RETRY_TIME)
+    if ok then
+        dbg("Farm", "attack order sent")
+    else
+        dbg("Farm", "could not engage (modules ready:", Mods.Ready, "| pack:", group.pack ~= nil, "| err:", Mods.lastErr, ")")
+    end
+    return ok
+end
+
+local function packNames(group)
+    local names = {}
+    for _, m in ipairs(group.members) do
+        table.insert(names, m.name or (m.id and EnemyById[m.id]) or m.model.Name)
+    end
+    return table.concat(names, ", ")
+end
+
+----------------------------------------------------------------
+-- Auto Farm state machine
+----------------------------------------------------------------
+-- The game tells us the moment a kill happens (before the corpse model is removed from workspace),
+-- so Auto Farm can jump to the next pack right away instead of waiting for the models to disappear.
+State.KillAt = 0
+State.KillCount = 0
+connectNetworkEvent("KillXP_Gained", function()
+    State.KillAt = tick()
+    State.KillCount += 1
+    dbg("Farm", "kill event received | total:", State.KillCount)
+end)
+
+local skipLogged = {}
+local lastIdleLog = 0
+
+-- Valid packs for Auto Farm, nearest first:
+--   keep  : at least one member is a selected enemy
+--   skip  : any member is a Strong Enemy that is NOT selected (the whole army is skipped)
+local function buildFarmPacks(fromPos)
+    local now = tick()
+    cleanPackBlacklist(now)
+
+    local items = {}
+    for model, id in pairs(Enemies) do
+        local exp = State.Blacklist[model]
+        if isAlive(model) and not (exp and now < exp) then
+            local pos = getInstancePos(model)
+            if pos then
+                table.insert(items, { model = model, id = id, pos = pos, name = EnemyById[id] })
+            end
+        end
+    end
+    if #items == 0 then return {} end
+
+    local valid = {}
+    for _, g in ipairs(groupPacks(items, fromPos)) do
+        if not packBlocked(g.key, now) then
+            local hasSelected, strongName = false, nil
+            for _, m in ipairs(g.members) do
+                if State.SelectedIds[m.id] then
+                    hasSelected = true
+                elseif STRONG[m.id] then
+                    strongName = strongName or m.name
+                end
+            end
+
+            if hasSelected then
+                if strongName then
+                    if not skipLogged[g.key] then
+                        skipLogged[g.key] = true
+                        dbg("Farm", "skipped pack of", #g.members, "- unselected strong enemy inside:", strongName)
+                    end
+                else
+                    skipLogged[g.key] = nil
+                    table.insert(valid, g)
+                end
+            end
+        end
+    end
+
+    table.sort(valid, function(a, b) return a.dist < b.dist end)
+    return valid
+end
+
+----------------------------------------------------------------
+-- Drops (each drop is its own Model named "ImageDrop": Anchor / Attachments / Trail / Gui / Shadow)
+-- Tracked by events, so the moment a drop is removed (collected) the farm reacts and moves on.
+----------------------------------------------------------------
+local DROP_NAME = "ImageDrop"
+local DROP_APPEAR = 0         -- after a kill, wait up to this long for the first drop to appear (0 = no delay)
+local DROP_SETTLE = 0      -- after the LAST drop is gone, wait this long for late drops (0 = move on instantly)
+local DROP_STUCK = 6          -- give up on a single drop (unreachable / not collecting) after this many seconds
+
+local Drops = {}              -- [Model] = true (live drops)
+local DropCount = 0
+local DropIgnored = setmetatable({}, { __mode = "k" })
+
+local function addDrop(inst)
+    if inst.Name ~= DROP_NAME or Drops[inst] then return end
+    if not (inst:IsA("Model") or inst:IsA("BasePart")) then return end
+    Drops[inst] = true
+    DropCount += 1
+    dbg("Drop", "appeared | live drops:", DropCount)
+end
+
+local function removeDrop(inst)
+    if not Drops[inst] then return end
+    Drops[inst] = nil
+    DropCount -= 1
+    dbg("Drop", "removed | live drops:", DropCount)
+end
+
+table.insert(State.Connections, workspace.DescendantAdded:Connect(addDrop))
+table.insert(State.Connections, workspace.DescendantRemoving:Connect(removeDrop))
+for _, inst in ipairs(workspace:GetChildren()) do addDrop(inst) end
+
+local function dropPos(drop)
+    local anchor = drop:FindFirstChild("Anchor")
+    if anchor and anchor:IsA("BasePart") then return anchor.Position end
+    return getInstancePos(drop)
+end
+
+local function nearestDrop(fromPos)
+    local best, bestDist
+    for drop in pairs(Drops) do
+        if drop.Parent and not DropIgnored[drop] then
+            local p = dropPos(drop)
+            if p then
+                local d = (p - fromPos).Magnitude
+                if not bestDist or d < bestDist then best, bestDist = drop, d end
+            end
+        end
+    end
+    return best, bestDist
+end
+
+local function activeDropCount()
+    local n = 0
+    for drop in pairs(Drops) do
+        if drop.Parent and not DropIgnored[drop] then n += 1 end
+    end
+    return n
+end
+
+-- Independent collector: runs on its own while "Auto Collect Drop" is on (with or without Auto Farm).
+-- It pauses only while Auto Farm is teleporting / fighting a pack, so the two never fight over your position.
+State.AutoCollectDrop = false
+State.FarmBusy = false
+
+task.spawn(function()
+    local current, currentAt, lastTp = nil, 0, 0
+    while State.Running do
+        task.wait()
+
+        if not State.AutoCollectDrop or State.FarmBusy then
+            current = nil
+        else
+            local hrp = getRoot()
+            if hrp then
+                if current and not Drops[current] then
+                    dbg("Collect", "drop collected | remaining:", activeDropCount())
+                    current = nil
+                end
+
+                if not current then
+                    local drop = nearestDrop(hrp.Position)
+                    if drop then
+                        current, currentAt, lastTp = drop, tick(), 0
+                        dbg("Collect", "going to drop | remaining:", activeDropCount())
+                    end
+                end
+
+                if current then
+                    if tick() - currentAt > DROP_STUCK then
+                        dbg("Collect", "drop stuck, ignoring it")
+                        DropIgnored[current] = true
+                        current = nil
+                    elseif tick() - lastTp >= 0.1 then
+                        local p = dropPos(current)
+                        if p and (p - hrp.Position).Magnitude > 8 then
+                            lastTp = tick()
+                            hrp.CFrame = CFrame.new(p + Vector3.new(0, 3, 0))
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- Auto Farm helper: after a kill, give the collector a moment to pick everything up,
+-- then return the instant the last drop is gone (only used when Auto Collect Drop is on)
+local function waitForDropsCleared()
+    local appear = tick() + DROP_APPEAR
+    while State.Running and State.AutoFarm and State.AutoCollectDrop and activeDropCount() == 0 and tick() < appear do
+        task.wait()
+    end
+
+    local deadline = tick() + DROP_TIMEOUT
+    local emptySince
+    while State.Running and State.AutoFarm and State.AutoCollectDrop and tick() < deadline do
+        if activeDropCount() == 0 then
+            emptySince = emptySince or tick()
+            if tick() - emptySince >= DROP_SETTLE then
+                dbg("Farm", "all drops gone, next target")
+                return
+            end
+        else
+            emptySince = nil
+        end
+        task.wait()
+    end
+end
+
+local function farmStep()
+    local hrp = getRoot()
+    if not hrp then return end
+
+    if next(State.SelectedIds) == nil then
+        if tick() - lastIdleLog > 5 then lastIdleLog = tick() dbg("Farm", "no enemies selected") end
+        task.wait(0.15)
+        return
+    end
+
+    local packs = buildFarmPacks(hrp.Position)
+    if #packs == 0 then
+        if tick() - lastIdleLog > 5 then lastIdleLog = tick() dbg("Farm", "no valid packs, waiting for spawns") end
+        task.wait(0.15)
+        return
+    end
+
+    local group = packs[1]
+    State.FarmBusy = true -- pauses the drop collector while we teleport / fight
+    dbg("Farm", "pack found:", #group.members, "enemies [" .. packNames(group) .. "]", ("%.0f studs"):format(group.dist), "| valid packs:", #packs)
+
+    -- ONE teleport for the whole pack (onto its nearest member, no offset)
+    teleportToPack(hrp, group)
+    dbg("Farm", "teleported to pack")
+    task.wait(TELEPORT_SLEEP)
+    if not anyAlive(group.members) then return end
+
+    -- ONE engage for the whole pack
+    if not engagePackGroup(group) then
+        blacklistPack(group, 10)
+        dbg("Farm", "engage failed, blacklisting pack for 10s, next pack")
+        return
+    end
+
+    dbg("Farm", "fighting, waiting for the pack to die")
+    local total = #group.members
+    local deadline = tick() + KILL_TIMEOUT
+    local lastAttack = tick()
+    local killsAtStart = State.KillCount
+
+    -- the pack counts as cleared as soon as: every kill event arrived, no member is alive any more,
+    -- or a kill was seen and no further kill follows within KILL_GRACE (no waiting for corpses to despawn)
+    local function packDone()
+        local kills = State.KillCount - killsAtStart
+        if kills >= total or not anyAlive(group.members) then return true end
+        return kills >= 1 and tick() - State.KillAt >= KILL_GRACE
+    end
+
+    while State.Running and State.AutoFarm and tick() < deadline and not packDone() do
+        if tick() - lastAttack >= REENGAGE_INTERVAL then
+            lastAttack = tick()
+            dbg("Farm", "no kill yet, re-sending attack order")
+            engageGroup(group)
+        end
+        task.wait()
+    end
+    if not (State.Running and State.AutoFarm) then return end
+
+    if not packDone() then
+        dbg("Farm", "kill timeout, blacklisting pack")
+        blacklistPack(group, 10)
+        return
+    end
+
+    -- pack cleared: never re-pick its corpses while they are still in workspace
+    blacklistPack(group, 3)
+    dbg("Farm", "pack defeated")
+
+    State.FarmBusy = false
+    if State.AutoCollectDrop then waitForDropsCleared() end
+    dbg("Farm", "next pack")
+end
+
+-- Step 1 of Auto Farm: travel to the selected map, then wait for the map and entities to load
+local OVERWORLD_PLACE = 78266264678775
+local TRAVEL_LOAD_WAIT = 2
+
+local function travelToSelectedMap()
+    local id = State.BossMap
+    State.NeedTravel = false
+    if id == "" or not MapById[id] then return end
+    if game.PlaceId ~= OVERWORLD_PLACE then
+        dbg("Farm", "not in the overworld, skipping map travel")
+        return
+    end
+
+    State.FarmBusy = true -- pause the drop collector while we travel
+    local remote = waitNetworkRemote("Overworld_Travel", 5)
+    if not remote then
+        dbg("Farm", "Overworld_Travel remote not found")
+        State.FarmBusy = false
+        return
+    end
+
+    dbg("Farm", "traveling to", MapById[id].display, "(" .. id .. ")")
+    local ok, res = pcall(function()
+        if remote:IsA("RemoteFunction") then
+            return remote:InvokeServer(id)
+        end
+        remote:FireServer(id)
+    end)
+    if ok then
+        dbg("Farm", "Overworld_Travel returned:", res)
+    else
+        dbg("Farm", "Overworld_Travel failed:", res)
+    end
+
+    dbg("Farm", "waiting", TRAVEL_LOAD_WAIT, "s for the map and entities to load")
+    task.wait(TRAVEL_LOAD_WAIT)
+    State.FarmBusy = false
+end
+
+task.spawn(function()
+    while State.Running do
+        task.wait()
+        if State.AutoFarm and not State.AutoBoss then
+            if State.NeedTravel then
+                local ok, err = pcall(travelToSelectedMap)
+                State.FarmBusy = false
+                if not ok then warn("[Seoul Hub] Travel error: " .. tostring(err)) end
+            else
+                local ok, err = pcall(farmStep)
+                State.FarmBusy = false
+                if not ok then warn("[Seoul Hub] AutoFarm error: " .. tostring(err)) task.wait(1) end
+            end
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- Auto Boss
+----------------------------------------------------------------
+local BOSS_LOBBY_PLACE = 78266264678775  -- enter the gate here (ChallengeBoss)
+local BOSS_FIGHT_PLACE = 79755351995296  -- boss fight happens here (gate step is skipped)
+
+-- kind -> priority:  tool = 1 (enemy tools), enemy = 2 (regular map enemies), boss2 = 3, boss = 4 (main boss)
+local BOSS_PRIORITY = { tool = 1, boss2 = 3, boss = 4 }
+local REGULAR_ENEMY_PRIORITY = 2
+
+local BOSS_MAPS = {
+    { id = "alien", display = "Blue Planet", targets = {
+        { "alien_boss", "Galactic Emperor", "boss" },
+    } },
+    { id = "pirate", display = "Pirate Town", targets = {
+        { "marine_captain", "Marine Captain", "boss" },
+        { "marine_lieutenant", "Marine Lieutenant", "boss2" },
+        { "marine_phone", "Marine Phone", "tool" },
+    } },
+    { id = "ninja", display = "Land of Ninjas", targets = {
+        { "snake_ninja", "Snake Ninja", "boss" },
+        { "fire_coffin", "Fire Coffin", "tool" },
+        { "lightning_coffin", "Lightning Coffin", "tool" },
+        { "nature_coffin", "Sand Coffin", "tool" },
+        { "water_coffin", "Water Coffin", "tool" },
+    } },
+    { id = "city", display = "Curse City", targets = {
+        { "curse_king", "Curse King", "boss" },
+    } },
+    { id = "ant", display = "Ant Invasion", targets = {} }, -- next update
+}
+
+local BossMapById, BossInfo = {}, {}     -- BossInfo[modelName] = { map, name, display, kind, prio }
+for _, m in ipairs(BOSS_MAPS) do
+    BossMapById[m.id] = m
+    for _, t in ipairs(m.targets) do
+        BossInfo[t[1]] = { map = m.id, name = t[1], display = t[2], kind = t[3], prio = BOSS_PRIORITY[t[3]] }
+    end
+end
+
+State.BossMap = ""            -- selected map id (alien / pirate / ninja / city / ant)
+State.BossComplete = false
+
+local GATE_COOLDOWN = 12      -- seconds between ChallengeBoss calls
+local BOSS_REENGAGE = 1     -- re-send the attack order every N seconds on the current target
+local BOSS_TIMEOUT = 900      -- give up on the whole fight after this many seconds
+local INTRO_FALLBACK = 12     -- wait this long for the boss spawn intro, then go to the boss anyway
+local CHEST_WAIT = 10         -- seconds to wait for a chest after "victory"
+local CHEST_GRACE = 6         -- no chest model after this long but we have an id -> open by id anyway
+local OPEN_RETRY = 3          -- seconds between OpenChest attempts
+local OPEN_MAX_TRIES = 3
+local CLICK_INTERVAL = 0.4    -- seconds between taps on the reward popup
+local CLICK_MAX = 1
+local POPUP_DELAY = 0.5       -- wait this long after ResourcesGet_Show before the first tap
+local RETURN_INTERVAL = 6     -- Auto Repeat: seconds between "return to lobby" attempts (no voting, it just teleports back)
+local RETURN_MAX = 4          -- Auto Repeat: max attempts before giving up
+local CLICK_FALLBACK = Vector2.new(0.5, 0.92) -- where to tap when no "tap to continue" label is found
+
+local Boss = {}
+local BossModels = {}         -- [Model] = info  (bosses, boss 2, enemy tools: event driven)
+local BossIntroAt = 0
+
+local function resetBoss()
+    Boss.stage = "idle"       -- idle -> fighting -> chest -> opening -> completed
+    Boss.enterAt = 0
+    Boss.start = 0
+    Boss.target = nil
+    Boss.hadTarget = false
+    Boss.noTargetAt = nil
+    Boss.bossSeenAt = nil
+    Boss.victory = false
+    Boss.defeat = false
+    Boss.chestStart = 0
+    Boss.openAt, Boss.openTries = 0, 0
+    Boss.rewardShown, Boss.rewardAt, Boss.clicks, Boss.lastClick = false, 0, 0, 0
+    Boss.notified = false
+    Boss.returns, Boss.lastReturn = 0, 0
+    State.BossComplete = false
+    State.FarmBusy = false
+end
+resetBoss()
+
+----------------------------------------------------------------
+-- Boss / enemy tool tracking (events, no constant scanning)
+----------------------------------------------------------------
+local function registerBossModel(inst)
+    if inst.ClassName ~= "Model" or BossModels[inst] then return end
+    local info = BossInfo[inst.Name]
+    if not info then return end
+    BossModels[inst] = info
+    dbg("Boss", "detected", info.display, "(" .. info.name .. ")", "| kind:", info.kind, "| priority:", info.prio)
+end
+
+local function unregisterBossModel(inst)
+    local info = BossModels[inst]
+    if not info then return end
+    BossModels[inst] = nil
+    State.Blacklist[inst] = nil
+    dbg("Boss", "despawned", info.display)
+end
+
+table.insert(State.Connections, workspace.DescendantAdded:Connect(registerBossModel))
+table.insert(State.Connections, workspace.DescendantRemoving:Connect(unregisterBossModel))
+
+task.spawn(function()
+    -- what already exists (after a teleport the boss may be there before the script loads)
+    for _, child in ipairs(workspace:GetChildren()) do
+        registerBossModel(child)
+        for _, inst in ipairs(child:GetChildren()) do registerBossModel(inst) end
+    end
+    local t0 = os.clock()
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        registerBossModel(inst)
+        if os.clock() - t0 > 0.004 then
+            task.wait()
+            t0 = os.clock()
+            if not State.Running then return end
+        end
+    end
+end)
+
+-- the map filter: the selected map, or every map when none is selected (e.g. config not loaded yet)
+local function mapAllowed(mapId)
+    local sel = State.BossMap
+    if sel == "" or not BossMapById[sel] or #BossMapById[sel].targets == 0 then return true end
+    return mapId == sel
+end
+
+-- Boss packs. Every active enemy / tool / boss is resolved to its pack (Packs.packOf) and grouped by packId.
+-- A pack's priority is the best (lowest) priority among its members, so the order stays strict:
+--   1 Enemy Tools -> 2 Regular Enemies -> 3 Boss 2 -> 4 Main Boss ; nearest pack first inside a priority.
+local function pickBossPack(fromPos)
+    local now = tick()
+    cleanPackBlacklist(now)
+
+    local items, seen = {}, {}
+    local function add(model, prio, name)
+        local bexp = State.Blacklist[model]
+        if seen[model] or not isAlive(model) or (bexp and tick() < bexp) then return end
+        local pos = getInstancePos(model)
+        if not pos then return end
+        seen[model] = true
+        table.insert(items, { model = model, pos = pos, prio = prio, name = name })
+    end
+
+    for model, info in pairs(BossModels) do
+        if mapAllowed(info.map) then add(model, info.prio, info.display) end
+    end
+    for model, id in pairs(Enemies) do
+        if mapAllowed(EnemyMap[id]) then add(model, REGULAR_ENEMY_PRIORITY, EnemyById[id]) end
+    end
+    if #items == 0 then return nil end
+
+    local best
+    for _, g in ipairs(groupPacks(items, fromPos)) do
+        if not packBlocked(g.key, now) then
+            for _, m in ipairs(g.members) do
+                if not g.prio or m.prio < g.prio then
+                    g.prio = m.prio
+                    g.name = m.name
+                end
+            end
+            if #g.members > 1 then g.name = g.name .. " +" .. (#g.members - 1) end
+
+            if not best or g.prio < best.prio or (g.prio == best.prio and g.dist < best.dist) then
+                best = g
+            end
+        end
+    end
+    return best
+end
+
+----------------------------------------------------------------
+-- Events
+----------------------------------------------------------------
+-- PlayEffect(..., "EnemySpawnIntroAnimation", ...) = the boss spawn intro
+local function hasIntro(value, depth)
+    if type(value) == "string" then
+        return value:lower():find("enemyspawnintro", 1, true) ~= nil
+    elseif type(value) == "table" and depth < 3 then
+        for k, v in pairs(value) do
+            if hasIntro(k, depth + 1) or hasIntro(v, depth + 1) then return true end
+        end
+    end
+    return false
+end
+
+connectNetworkEvent("PlayEffect", function(...)
+    if not State.AutoBoss then return end
+    local args = table.pack(...)
+    for i = 1, args.n do
+        if hasIntro(args[i], 0) then
+            BossIntroAt = tick()
+            return
+        end
+    end
+end)
+
+-- MatchResults_OutcomeBanner("victory") -> boss defeated, go for the chest
+connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
+    if not State.AutoBoss then return end
+    local o = tostring(outcome):lower()
+    dbg("Boss", "OutcomeBanner:", o)
+    if o == "victory" then
+        Boss.victory = true
+    elseif o:find("defeat") or o:find("lose") or o:find("fail") then
+        Boss.defeat = true
+    end
+end)
+
+-- ResourcesGet_Show: the reward popup (after OpenChest) -> wait POPUP_DELAY, then tap to dismiss
+connectNetworkEvent("ResourcesGet_Show", function(items, info)
+    if not State.AutoBoss then return end
+    local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
+    dbg("Boss", "ResourcesGet_Show:", popupId)
+    if Boss.stage == "opening" or Boss.stage == "chest" then
+        Boss.rewardShown = true
+        Boss.rewardAt = tick()
+        Boss.clicks, Boss.lastClick = 0, 0
+    end
+end)
+
+-- MatchResults_Open: the run is over -> BossComplete = true
+connectNetworkEvent("MatchResults_Open", function()
+    if not State.AutoBoss then return end
+    if Boss.stage == "idle" and game.PlaceId ~= BOSS_FIGHT_PLACE then return end
+    State.BossComplete = true
+    dbg("Boss", "MatchResults_Open -> BossComplete = true")
+end)
+
+----------------------------------------------------------------
+-- Chest id (UUID) discovery + OpenChest
+----------------------------------------------------------------
+local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+local function isUuid(s)
+    return type(s) == "string" and s:match(UUID_PATTERN) ~= nil
+end
+
+local SeenIds = {}          -- UUIDs the server sent us through RemoteEvents while Auto Boss is on
 local SnifferStarted = false
 
 local function scanForIds(value, src, depth, path)
@@ -1184,19 +1547,15 @@ end
 local function startSniffer()
     if SnifferStarted then return end
     SnifferStarted = true
-
     task.spawn(function()
         local net = ReplicatedStorage:WaitForChild("Network", 15)
         if not net then return end
 
         local function hook(remote)
             if not remote:IsA("RemoteEvent") then return end
-
             table.insert(State.Connections, remote.OnClientEvent:Connect(function(...)
                 if not (State.Running and State.AutoBoss) then return end
-                if remote.Name == "AwardDrops" then return end
-
-                -- boss runs: remember every UUID (chest id candidates)
+                if remote.Name == "AwardDrops" or remote.Name == "PlayEffect" then return end
                 local args = table.pack(...)
                 for i = 1, args.n do
                     scanForIds(args[i], remote.Name, 0, "arg" .. i)
@@ -1209,11 +1568,9 @@ local function startSniffer()
     end)
 end
 
--- ids of entities that carry a "chest" component (same way the attack id is resolved)
 local function chestIdsFromEcs()
     local ids = {}
     if not Mods.Ready then return ids end
-
     for name, comp in pairs(Mods.Components) do
         if type(name) == "string" and name:lower():find("chest") then
             pcall(function()
@@ -1227,10 +1584,22 @@ local function chestIdsFromEcs()
     return ids
 end
 
--- All possible OpenChest ids, best guess first: { id = ..., src = "where it came from" }
+-- workspace.Maps.primary.World1Chest (any WorldXChest)
+local function findChest()
+    local maps = workspace:FindFirstChild("Maps")
+    local primary = maps and maps:FindFirstChild("primary")
+    if not primary then return nil end
+    local direct = primary:FindFirstChild("World1Chest", true)
+    if direct then return direct end
+    for _, child in ipairs(primary:GetChildren()) do
+        if child.Name:match("^World%d+Chest$") then return child end
+    end
+    return nil
+end
+
+-- every possible OpenChest id, best guess first
 local function chestCandidates(chest)
     local out, seen = {}, {}
-
     local function add(id, src)
         local key = tostring(id)
         if id ~= nil and not seen[key] then
@@ -1239,7 +1608,6 @@ local function chestCandidates(chest)
         end
     end
 
-    -- 1) the chest model (attributes, names, StringValues)
     local function inspect(inst)
         for k, v in pairs(inst:GetAttributes()) do
             if isUuid(v) then add(v, "attribute " .. inst.Name .. "." .. k) end
@@ -1254,595 +1622,369 @@ local function chestCandidates(chest)
         end)
     end
 
-    -- 2) ids the server sent us, newest first: events with "chest" in the name first,
-    --    then the MatchResults_* events (MatchResults_Snapshot carries the run id)
     local fresh = {}
     for _, s in ipairs(SeenIds) do table.insert(fresh, s) end
     table.sort(fresh, function(a, b) return a.at > b.at end)
-
     for _, s in ipairs(fresh) do
-        if s.src:lower():find("chest") and tick() - s.at < 600 then
-            add(s.id, "event " .. s.src .. " " .. s.path)
-        end
+        if s.src:lower():find("chest") and tick() - s.at < 600 then add(s.id, "event " .. s.src .. " " .. s.path) end
     end
     for _, s in ipairs(fresh) do
-        if s.src:find("^MatchResults") and tick() - s.at < 600 then
-            add(s.id, "event " .. s.src .. " " .. s.path)
-        end
+        if s.src:find("^MatchResults") and tick() - s.at < 600 then add(s.id, "event " .. s.src .. " " .. s.path) end
     end
-
-    -- 3) ECS entity of a chest component
-    for _, id in ipairs(chestIdsFromEcs()) do
-        add(id, "ecs chest entity")
-    end
-
+    for _, id in ipairs(chestIdsFromEcs()) do add(id, "ecs chest entity") end
     return out
 end
 
 local function openChest(chest, attempt)
     local remote = getNetworkRemote("OpenChest")
     if not remote then
-        warn("[Seoul Hub] OpenChest remote not found")
+        dbg("Boss", "OpenChest remote not found")
         return false
     end
 
     local cands = chestCandidates(chest)
     if #cands == 0 then
-        if attempt == 1 then
-            warn("[Seoul Hub] No chest id found.")
-        end
-        -- last resort: a prompt on the chest
+        if attempt == 1 then dbg("Boss", "no chest id found yet") end
         return chest and firePrompts(chest) or false
     end
 
     local pick = cands[((attempt - 1) % #cands) + 1]
+    dbg("Boss", "OpenChest attempt", attempt, "| id:", pick.id, "| from:", pick.src)
     pcall(function() remote:FireServer(pick.id) end)
     return true
 end
 
--- workspace.Maps.primary.World1Chest (any WorldXChest)
-local function findChest()
-    local maps = workspace:FindFirstChild("Maps")
-    local primary = maps and maps:FindFirstChild("primary")
-    if not primary then return nil end
-
-    local direct = primary:FindFirstChild("World1Chest", true)
-    if direct then return direct end
-
-    for _, child in ipairs(primary:GetChildren()) do
-        if child.Name:match("^World%d+Chest$") then return child end
-    end
-    return nil
-end
-
-local function bossIdOf(model)
-    return BossMapByModel[model.Name] or model.Name:match("^(.+)_boss$")
-end
-
--- workspace.<id>_boss : the selected map first, any "_boss" model otherwise
-local function findBoss()
-    local B = State.Boss
-
-    local introName = State.Intro and State.Intro.boss
-    if introName then
-        local fromIntro = workspace:FindFirstChild(introName)
-        if fromIntro and fromIntro:IsA("Model") and fromIntro ~= B.lastModel and isAlive(fromIntro) then
-            return fromIntro
-        end
-    end
-
-    if State.BossMap ~= "" then
-        local preferred = workspace:FindFirstChild(BossModelByMap[State.BossMap] or (State.BossMap .. "_boss"))
-        if preferred and preferred:IsA("Model") and preferred ~= B.lastModel and isAlive(preferred) then
-            return preferred
-        end
-    end
-
-    for _, child in ipairs(workspace:GetChildren()) do
-        if child:IsA("Model") and isBossName(child.Name) and child ~= B.lastModel and isAlive(child) then
-            return child
+----------------------------------------------------------------
+-- Screen tap (dismiss the reward popup)
+----------------------------------------------------------------
+local function findTapElement()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.AbsoluteSize.X > 0 then
+            local t = tostring(d.Text):lower()
+            if t:find("tap") or t:find("click") or t:find("continue") then
+                local shown, p = true, d.Parent
+                while p and p ~= pg do
+                    if (p:IsA("GuiObject") and not p.Visible) or (p:IsA("LayerCollector") and not p.Enabled) then
+                        shown = false
+                        break
+                    end
+                    p = p.Parent
+                end
+                if shown then return d end
+            end
         end
     end
     return nil
 end
 
--- ChallengeBoss:InvokeServer("alien")  (yields, so it runs in its own thread)
--- If the remote is missing it keeps retrying; bossStep calls this again after the cooldown.
-local function enterBossGate(id)
-    queueReload()
+local function clickAnywhere()
+    local x, y
+    local el = findTapElement()
+    if el then
+        local inset = GuiService:GetGuiInset()
+        x = el.AbsolutePosition.X + el.AbsoluteSize.X / 2
+        y = el.AbsolutePosition.Y + el.AbsoluteSize.Y / 2 + inset.Y
+        if el:IsA("TextButton") and firesignal then
+            pcall(function() firesignal(el.MouseButton1Click) end)
+            pcall(function() firesignal(el.Activated) end)
+        end
+    else
+        local cam = workspace.CurrentCamera
+        local size = cam and cam.ViewportSize or Vector2.new(800, 600)
+        x, y = size.X * CLICK_FALLBACK.X, size.Y * CLICK_FALLBACK.Y
+    end
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end)
+    pcall(function()
+        VirtualInputManager:SendTouchEvent(1, 0, x, y)
+        task.wait(0.05)
+        VirtualInputManager:SendTouchEvent(1, 2, x, y)
+    end)
+end
+
+----------------------------------------------------------------
+-- Auto Boss flow
+----------------------------------------------------------------
+-- True when ChallengeBoss answered "<name> isn't in this world" (the boss belongs to another world/map).
+-- Handles the table reply {false, {template = ...}} as well as an error string from pcall.
+local WORLD_MISMATCH_TEXT = "isn't in this world"
+local function containsMismatch(v, depth)
+    if type(v) == "string" then
+        return v:find(WORLD_MISMATCH_TEXT, 1, true) ~= nil
+    elseif type(v) == "table" and depth < 3 then
+        if v.template == "{name} isn't in this world" then return true end
+        for _, x in pairs(v) do
+            if containsMismatch(x, depth + 1) then return true end
+        end
+    end
+    return false
+end
+
+local function isWorldMismatch(ok, res, info)
+    if ok then
+        -- server reply: res == false, info == { template = ..., args = { name = ... } }
+        return res == false and containsMismatch(info, 0)
+    end
+    -- pcall error (string / table)
+    return containsMismatch(res, 0)
+end
+
+-- Step 1 (lobby only): ChallengeBoss:InvokeServer(mapId)
+-- World mismatch fallback: Overworld_Travel(mapId) -> wait 1.5 s -> ChallengeBoss(mapId) again
+local function enterBossGate(mapId)
+    queueReload() -- the hub reloads itself in the boss place
     task.spawn(function()
-        local B = State.Boss
         local remote = waitNetworkRemote("ChallengeBoss", 10)
         if not remote then
-            warn("[Seoul Hub] ChallengeBoss remote not found, retrying...")
-            B.enterAt = 0 -- no cooldown: bossStep tries again on its next tick
+            dbg("Boss", "ChallengeBoss remote not found, retrying")
+            Boss.enterAt = 0
             return
         end
+        dbg("Boss", "entering boss gate:", mapId)
 
-        local packed = table.pack(pcall(function() return remote:InvokeServer(id) end))
-
-        if not packed[1] then
-            B.enterAt = tick() - GATE_COOLDOWN + 3 -- call errored: retry in ~3s
-        end
-    end)
-end
-
--- ChallengeBoss is refused inside the boss place, so go back to the overworld first.
--- The queued script reloads there and (with Auto Boss on) enters the gate again.
-local function returnToOverworld()
-    queueReload()
-    local ok, err = pcall(function()
-        TeleportService:Teleport(LOBBY_PLACE, LocalPlayer)
-    end)
-    if not ok then
-        warn("[Seoul Hub] Teleport to the overworld failed: " .. tostring(err))
-    end
-end
-
--- PlayEffect(9, "EnemySpawnIntroAnimation", nil, {id=..., __entityModel=true}, Animations.movement.alien_boss.spawnIn)
--- The boss spawn intro: Auto Boss waits for it before teleporting to the boss.
-State.Intro = { at = 0, boss = nil, id = nil }
-
-connectNetworkEvent("PlayEffect", function(arg1, effectName, arg3, info, anim)
-    if effectName ~= "EnemySpawnIntroAnimation" then return end
-
-    -- the animation sits in Animations.movement.<boss id>_boss, regular mobs use another folder
-    local parentName
-    if typeof(anim) == "Instance" and anim.Parent then parentName = anim.Parent.Name end
-
-    if parentName and not isBossName(parentName) and not parentName:lower():find("boss") then return end -- normal mob spawn
-
-    State.Intro.at = tick()
-    State.Intro.boss = parentName
-    State.Intro.id = type(info) == "table" and info.id or nil
-end)
-
--- Mobs that spawn while the boss is being fought: models that were not there when the fight started.
-local function newWeakSet() return setmetatable({}, { __mode = "k" }) end
-
-local function snapshotEnemies()
-    local set = newWeakSet()
-    local root = getEnemiesRoot()
-    for _, child in ipairs(root:GetChildren()) do
-        if child:IsA("Model") then set[child] = true end
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do
-                if sub:IsA("Model") then set[sub] = true end
+        -- ChallengeBoss:InvokeServer(mapId) -> success (bool), info (table | string)
+        -- A refusal looks like: false, { template = "{name} isn't in this world", args = { name = ... } }
+        local function callGate()
+            local ok, a, b
+            if remote:IsA("RemoteFunction") then
+                ok, a, b = pcall(function() return remote:InvokeServer(mapId) end)
+            else
+                ok, a, b = pcall(function() remote:FireServer(mapId) end)
             end
+            return ok, a, b
         end
-    end
-    for _, child in ipairs(workspace:GetChildren()) do
-        if child:IsA("Model") then set[child] = true end
-    end
-    if Mods.Ready then
-        pcall(function()
-            for _, m in Mods.Query do
-                if typeof(m) == "Instance" and m:IsA("Model") then set[m] = true end
-            end
-        end)
-    end
-    return set
-end
 
-local function resetBossStage()
-    local B = State.Boss
-    B.baseline = newWeakSet()
-    B.addSeen = newWeakSet()
-    B.addDropped = newWeakSet()
-    B.addState = newWeakSet()
-    B.fightingAdds = false
-    B.stage = "idle"
-    B.bossSeenAt = nil
-    B.model = nil
-    B.chest = nil
-    B.victory = false
-    B.opened = false
-    B.failed = false
-    B.engaged = false
-    B.notified = false
-    B.deadAt = nil
-    B.rewardShown = false
-    B.clicks = 0
-    B.lastClick = 0
-    B.idleSince = tick()
-    State.Fight = nil
-end
-resetBossStage()
+        local ok, res, info = callGate()
 
--- ResourcesGet_Show: reward popup after OpenChest ({items}, {popupId = "chest:<uuid>"})
--- Registered BEFORE MatchResults_Open: once it fires we tap / click until MatchResults_Open arrives.
-connectNetworkEvent("ResourcesGet_Show", function(items, info)
-    if not State.AutoBoss then return end
-    local B = State.Boss
-    local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
+        if isWorldMismatch(ok, res, info) then
+            dbg("Boss", "boss is not in this world, traveling to", mapId, "first")
 
-    if (B.stage == "opening" or B.stage == "chest") and popupId:find("^chest:") then
-        B.rewardShown = true
-        B.clicks = 0
-        B.lastClick = 0
-    end
-end)
-
--- MatchResults_OutcomeBanner: ("victory", false) -> boss defeated, go for the chest
-connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
-    if not State.AutoBoss then return end
-    local B = State.Boss
-    local o = tostring(outcome):lower()
-
-    if o == "victory" then
-        if B.stage == "fighting" then
-            B.victory = true
-        elseif B.stage == "idle" and BOSS_PLACES[game.PlaceId] then
-            -- the fight was already over when we looked for the boss: go straight to the chest
-            B.stage = "chest"
-            B.chestStart = tick()
-        end
-    elseif o:find("defeat") or o:find("lose") or o:find("fail") then
-        if B.stage == "fighting" then
-            B.failed = true
-            B.stage = "completed"
-        end
-    end
-end)
-
--- MatchResults_Open: fires after the reward popup was dismissed -> Boss = Completed
-connectNetworkEvent("MatchResults_Open", function()
-    if not State.AutoBoss then return end
-    local B = State.Boss
-    if B.stage == "opening" then
-        B.opened = true
-    end
-end)
-
--- Next mob to kill before the boss (nil when there is none):
---   0) coffins (Snake Ninja), nearest first
---   1) PRIORITY_ENEMIES (marine_phone, then marine_lieutenant) wherever they are, nearest first
---   2) known enemies of the maps (MapEnemies, like Auto Farm, e.g. Marine Lieutenant)
---   3) any other enemy that spawned after the fight started
-local function nextAdd(fromPos, now, onlyCoffins)
-    local B = State.Boss
-    local rootInst = getEnemiesRoot()
-    local best, bestDist, bestRank
-
-    local function consider(inst)
-        if not inst or not inst:IsA("Model") then return end
-        if inst == B.model or B.addDropped[inst] then return end
-        if isBossName(inst.Name) then return end
-        if onlyCoffins and not isCoffinName(inst.Name) then return end
-        if Players:GetPlayerFromCharacter(inst) then return end
-        if not isAlive(inst) then return end
-
-        local rank = priorityRank(inst.Name)
-        local priority = rank < math.huge
-        local known = priority or KnownEnemyNames[inst.Name] == true
-
-        if not known then
-            if B.baseline[inst] then return end -- was already there when the fight started
-
-            -- a real enemy has an ECS entity (without the game modules: a Humanoid)
-            local isEnemy = entityOfModel(inst) ~= nil
-            if not isEnemy and not Mods.Ready and inst:FindFirstChildOfClass("Humanoid") then isEnemy = true end
-            if not isEnemy then
-                local first = B.addSeen[inst]
-                if not first then
-                    B.addSeen[inst] = now
-                elseif now - first > ADD_SEEN_GRACE then
-                    B.addDropped[inst] = true -- effect / prop model, not an enemy
-                end
+            -- a. travel to the selected map, wait 1.5 s
+            local travel = waitNetworkRemote("Overworld_Travel", 5)
+            if not travel then
+                dbg("Boss", "Overworld_Travel remote not found, retrying later")
+                Boss.enterAt = tick() - GATE_COOLDOWN + 3
                 return
             end
+            local tok, tres = pcall(function()
+                if travel:IsA("RemoteFunction") then
+                    return travel:InvokeServer(mapId)
+                end
+                travel:FireServer(mapId)
+            end)
+            dbg("Boss", tok and "Overworld_Travel returned:" or "Overworld_Travel failed:", tres)
+            task.wait(1.5)
+
+            -- b. retry ChallengeBoss to enter the boss gate
+            dbg("Boss", "retrying ChallengeBoss:", mapId)
+            ok, res, info = callGate()
         end
 
-        local state = B.addState[inst]
-        if state and now - state.start > (priority and PRIORITY_TIMEOUT or ADD_TIMEOUT) then
-            B.addDropped[inst] = true
-            return
-        end
-
-        local ok, pivot = pcall(function() return inst:GetPivot() end)
-        if not ok then return end
-        local dist = (pivot.Position - fromPos).Magnitude
-
-        local better
-        if not best then
-            better = true
-        elseif rank ~= bestRank then
-            better = rank < bestRank
-        else
-            better = dist < bestDist
-        end
-        if better then
-            best, bestDist, bestRank = inst, dist, rank
-        end
-    end
-
-    for _, child in ipairs(rootInst:GetChildren()) do
-        consider(child)
-        if child:IsA("Folder") then
-            for _, sub in ipairs(child:GetChildren()) do consider(sub) end
-        end
-    end
-    for name in pairs(PRIORITY_ENEMIES) do
-        consider(workspace:FindFirstChild(name)) -- in case the enemies root is not where they live
-    end
-    for _, child in ipairs(workspace:GetChildren()) do
-        if isCoffinName(child.Name) then consider(child) end -- coffins can spawn straight in workspace
-    end
-    -- Curse City: Veil Vessels
-    local veil = getVeilFolder()
-    if veil then
-        for _, child in ipairs(veil:GetChildren()) do consider(child) end
-    end
-    -- any NEW enemy the game itself knows (ECS), wherever it spawns and whatever it is called
-    -- (models that existed when the fight started are in B.baseline and are ignored)
-    if Mods.Ready then
-        pcall(function()
-            for _, m in Mods.Query do
-                if typeof(m) == "Instance" and m:IsA("Model") then consider(m) end
+        if ok then
+            dbg("Boss", "ChallengeBoss returned:", res, info)
+            if res == false then
+                -- still refused (e.g. world not ready yet): retry in ~3s
+                Boss.enterAt = tick() - GATE_COOLDOWN + 3
             end
-        end)
-    end
-    return best, bestDist
+        else
+            dbg("Boss", "ChallengeBoss failed:", res)
+            Boss.enterAt = tick() - GATE_COOLDOWN + 3 -- retry in ~3s
+        end
+    end)
 end
 
--- Go to a spawned mob and send the attack order (re-sent every ADD_REENGAGE seconds)
-local function attackAdd(add, root, dist, now)
-    local B = State.Boss
-    local state = B.addState[add]
-    if not state then
-        state = { start = now, lastAttack = 0, tries = 0 }
-        B.addState[add] = state
-    end
-
-    if dist and dist > TELEPORT_MIN_DIST then
-        pcall(function() root.CFrame = add:GetPivot() + Vector3.new(0, 3, 0) end)
-        task.wait(TELEPORT_SLEEP)
-        if not isAlive(add) then return end
-    end
-
-    if now - state.lastAttack >= ADD_REENGAGE then
-        state.lastAttack = now
-        state.tries += 1
-        if not attackEnemy(add) and state.tries >= 4 then
-            warn("[Seoul Hub] Could not attack " .. add.Name .. ", ignoring it")
-            B.addDropped[add] = true
-        end
+local function finishBoss(failed)
+    Boss.stage = "completed"
+    State.FarmBusy = false
+    Boss.target = nil
+    if not Boss.notified then
+        Boss.notified = true
+        dbg("Boss", failed and "run ended without a clear result" or "boss run complete")
+        WindUI:Notify({
+            Title = "Auto Boss",
+            Content = failed and "Boss run ended without a clear result." or "Boss completed!",
+            Duration = 3,
+            Icon = "check",
+        })
     end
 end
 
 local function bossStep()
-    local B = State.Boss
-    local char = LocalPlayer.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
     local now = tick()
+    local hrp = getRoot()
 
     ------------------------------------------------ idle
-    if B.stage == "idle" then
-        if BOSS_PLACES[game.PlaceId] then
-            -- boss place: find workspace.<id>_boss
-            local boss = findBoss()
-            if not boss then
-                if now - B.idleSince > IDLE_REENTER and now - B.enterAt > GATE_COOLDOWN then
-                    B.enterAt = now
-                    returnToOverworld()
-                end
+    if Boss.stage == "idle" then
+        if game.PlaceId == BOSS_LOBBY_PLACE then
+            if State.BossMap == "" then return end -- the toggle already warned: "Select a map first."
+            local m = BossMapById[State.BossMap]
+            if not m or #m.targets == 0 then return end -- Ant Invasion: next update
+            if now - Boss.enterAt < GATE_COOLDOWN then return end
+            Boss.enterAt = now
+            enterBossGate(State.BossMap)
+        elseif game.PlaceId == BOSS_FIGHT_PLACE then
+            if not hrp then return end
+            if Boss.victory then
+                Boss.stage = "chest"
+                Boss.chestStart = now
                 return
             end
-            if not root then return end
-
-            -- wait for the PlayEffect "EnemySpawnIntroAnimation" before teleporting to the boss
-            -- (falls back after INTRO_FALLBACK seconds, e.g. when the event fired before the script loaded)
-            local intro = State.Intro
-            B.bossSeenAt = B.bossSeenAt or now
-            if not (intro.at > 0 and intro.at >= B.idleSince - 10) then
-                if now - B.bossSeenAt < INTRO_FALLBACK then
-                    if now - (B.introLog or 0) >= 5 then
-                        B.introLog = now
-                    end
-                    return
-                end
-            else
+            local t = pickBossPack(hrp.Position)
+            if t then
+                dbg("Boss", "fight started | first pack:", t.name, "| priority:", t.prio)
+                Boss.stage = "fighting"
+                Boss.start = now
+                State.BossComplete = false
             end
-            intro.at = 0
-
-            B.model = boss
-            B.lastId = bossIdOf(boss) or B.lastId
-
-            -- teleport to the boss, then attack like Auto Farm (attack, wait, claim drops)
-            root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0)
-            task.wait(TELEPORT_SLEEP)
-            if not isAlive(boss) then return end
-
-            State.Fight = {
-                model = boss,
-                name = boss.Name,
-                start = tick(),
-                killed = false,
-                killAt = 0,
-                lastDropAt = 0,
-                dropsSinceKill = false,
-                pending = nil,
-                isBoss = true,
-            }
-            B.baseline = snapshotEnemies()
-            B.addSeen = newWeakSet()
-            B.addDropped = newWeakSet()
-            B.addState = newWeakSet()
-            B.fightingAdds = false
-            B.stage = "fighting"
-            B.start = tick()
-            B.engaged = false
-            B.lastTry = 0
-            B.victory = false
-            B.rewardShown = false
-            B.opened = false
-            B.failed = false
-            B.deadAt = nil
-        else
-            -- lobby: enter the boss gate with the selected map id
-            local id = (State.BossMap ~= "" and State.BossMap) or B.lastId
-            if not id then return end
-            if now - B.enterAt < GATE_COOLDOWN then return end
-            B.enterAt = now
-            enterBossGate(id)
         end
         return
     end
 
     ------------------------------------------------ fighting
-    if B.stage == "fighting" then
-        local boss = B.model
+    if Boss.stage == "fighting" then
+        State.FarmBusy = true -- pauses the drop collector
 
-        if B.victory then
-            B.stage = "chest"
-            B.chestStart = now
+        if Boss.victory then
+            dbg("Boss", "victory -> chest")
+            Boss.stage = "chest"
+            Boss.chestStart = now
+            State.FarmBusy = false
             return
         end
-
-        if now - B.start > BOSS_TIMEOUT then
-            warn("[Seoul Hub] Boss fight timed out")
-            B.failed = true
-            B.stage = "completed"
+        if Boss.defeat then finishBoss(true) return end
+        if now - Boss.start > BOSS_TIMEOUT then
+            dbg("Boss", "fight timed out")
+            finishBoss(true)
             return
         end
+        if not hrp then return end
 
-        -- mobs that spawn during the fight are killed first
-        -- (Snake Ninja: only the coffins come before the boss, the other enemies come after it)
-        if boss and isAlive(boss) and root then
-            local onlyCoffins = boss.Name == SNAKE_NINJA and not SNAKE_NINJA_ENEMIES_BEFORE_BOSS
-            local add, dist = nextAdd(root.Position, now, onlyCoffins)
-            if add then
-                B.fightingAdds = true
-                attackAdd(add, root, dist, now)
-                return
-            elseif B.fightingAdds then
-                B.fightingAdds = false
-                pcall(function() root.CFrame = boss:GetPivot() + Vector3.new(0, 3, 0) end)
-                task.wait(TELEPORT_SLEEP)
-                B.engaged = false -- re-send the attack order on the boss
-                B.lastTry = 0
-                return
-            end
-        end
-
-        -- send the attack order (retry until the pack exists), re-send now and then
-        if not B.engaged then
-            if now - B.lastTry >= 1 then
-                B.lastTry = now
-                if boss and isAlive(boss) and attackEnemy(boss) then
-                    B.engaged = true
-                    B.engagedAt = now
+        local t = pickBossPack(hrp.Position)
+        if not t then
+            -- nothing left: the "victory" banner should arrive; fall back to the chest after a while
+            Boss.target = nil
+            if Boss.hadTarget then
+                Boss.noTargetAt = Boss.noTargetAt or now
+                if now - Boss.noTargetAt >= 8 then
+                    dbg("Boss", "no packs left and no victory banner, looking for the chest")
+                    Boss.stage = "chest"
+                    Boss.chestStart = now
+                    State.FarmBusy = false
                 end
             end
-        elseif boss and isAlive(boss) and now - B.engagedAt >= BOSS_REENGAGE then
-            B.engagedAt = now
-            attackEnemy(boss)
+            return
+        end
+        Boss.noTargetAt = nil
+
+        -- keep the current pack unless it died or a pack with a higher priority appeared
+        local cur = Boss.target
+        if cur and anyAlive(cur.members) and cur.prio <= t.prio then
+            if now - cur.lastAttack >= BOSS_REENGAGE then
+                cur.lastAttack = now
+                dbg("Boss", "re-sending attack order on", cur.name)
+                engageGroup(cur)
+            end
+            return
         end
 
-        -- boss is gone but no banner yet: give the banner a few seconds, then look for the chest
-        if not (boss and isAlive(boss)) then
-            if not B.deadAt then
-                B.deadAt = now
-            end
-            if now - B.deadAt > 8 then
-                B.stage = "chest"
-                B.chestStart = now
-                return
-            end
+        -- the main boss spawns with an intro animation: wait for it (or the fallback timeout)
+        if t.prio == BOSS_PRIORITY.boss and BossIntroAt < Boss.start - 10 then
+            Boss.bossSeenAt = Boss.bossSeenAt or now
+            if now - Boss.bossSeenAt < INTRO_FALLBACK then return end
         end
 
+        -- ONE teleport to the pack, ONE engage for the whole pack (same as Auto Farm)
+        dbg("Boss", "pack:", t.name, "| members:", #t.members, "| priority:", t.prio, ("| %.0f studs"):format(t.dist))
+        teleportToPack(hrp, t)
+        task.wait(TELEPORT_SLEEP)
+        if not anyAlive(t.members) then return end
+
+        if engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
+            Boss.hadTarget = true
+            t.lastAttack = tick()
+            Boss.target = t
+            dbg("Boss", "attack order sent on", t.name)
+        else
+            blacklistPack(t, 10)
+            dbg("Boss", "could not engage", t.name, "- blacklisted for 10s")
+        end
         return
     end
 
-    ------------------------------------------------ chest (wait for workspace.Maps.primary.World1Chest)
-    if B.stage == "chest" then
+    ------------------------------------------------ chest
+    if Boss.stage == "chest" then
         local chest = findChest()
         if not chest then
-            -- the chest model may never exist: the run id from the match events is enough
-            if now - B.chestStart >= CHEST_GRACE and #chestCandidates(nil) > 0 then
-                B.chest = nil
-                B.stage = "opening"
-                B.openAt = 0
-                B.openTries = 0
-                B.opened = false
+            if now - Boss.chestStart >= CHEST_GRACE and #chestCandidates(nil) > 0 then
+                dbg("Boss", "no chest model, opening by id")
+                Boss.chest = nil
+                Boss.stage = "opening"
+                Boss.openAt, Boss.openTries = 0, 0
                 return
             end
-            if now - B.chestStart > CHEST_WAIT then
-                warn("[Seoul Hub] Chest not found after the victory")
-                B.failed = true
-                B.stage = "completed"
+            if now - Boss.chestStart > CHEST_WAIT then
+                dbg("Boss", "chest not found after the victory")
+                finishBoss(true)
             end
             return
         end
 
-        if root then
-            pcall(function() root.CFrame = chest:GetPivot() + Vector3.new(0, 3, 0) end)
-        end
-        B.chest = chest
-        B.stage = "opening"
-        B.openAt = 0
-        B.openTries = 0
-        B.opened = false
+        dbg("Boss", "chest found:", chest.Name)
+        if hrp then pcall(function() hrp.CFrame = chest:GetPivot() end) end
+        Boss.chest = chest
+        Boss.stage = "opening"
+        Boss.openAt, Boss.openTries = 0, 0
         return
     end
 
-    ------------------------------------------------ opening (OpenChest -> reward popup -> click -> MatchResults_Open)
-    if B.stage == "opening" then
-        if B.opened then
-            B.stage = "completed"
-            return
-        end
+    ------------------------------------------------ opening (OpenChest -> reward popup -> tap -> MatchResults_Open)
+    if Boss.stage == "opening" then
+        if State.BossComplete then finishBoss(false) return end
 
-        -- reward popup is showing: stop re-sending OpenChest, tap / click until MatchResults_Open
-        if B.rewardShown then
-            if now - B.lastClick >= CLICK_INTERVAL then
-                B.lastClick = now
-                B.clicks += 1
+        if Boss.rewardShown then
+            -- step 7: wait POPUP_DELAY after ResourcesGet_Show, then tap to dismiss
+            if now - Boss.rewardAt >= POPUP_DELAY and now - Boss.lastClick >= CLICK_INTERVAL then
+                Boss.lastClick = now
+                Boss.clicks += 1
+                dbg("Boss", "tapping to dismiss the reward popup (" .. Boss.clicks .. ")")
                 clickAnywhere()
             end
-            if B.clicks >= CLICK_MAX then
-                B.stage = "completed"
-            end
+            if Boss.clicks >= CLICK_MAX then finishBoss(false) end
             return
         end
 
-        if now - B.openAt < OPEN_RETRY then return end
-
-        if B.openTries >= OPEN_MAX_TRIES then
-            warn("[Seoul Hub] Chest did not open, continuing anyway")
-            B.failed = true
-            B.stage = "completed"
+        if now - Boss.openAt < OPEN_RETRY then return end
+        if Boss.openTries >= OPEN_MAX_TRIES then
+            dbg("Boss", "chest did not open, continuing anyway")
+            finishBoss(true)
             return
         end
-
-        B.openTries += 1
-        B.openAt = now
-        openChest(B.chest, B.openTries)
+        Boss.openTries += 1
+        Boss.openAt = now
+        openChest(Boss.chest, Boss.openTries)
         return
     end
 
     ------------------------------------------------ completed
-    if B.stage == "completed" then
-        if not B.notified then
-            B.notified = true
-            WindUI:Notify({
-                Title = "Auto Boss",
-                Content = B.failed and "Boss run ended without a clear result."
-                    or ("Boss completed!" .. ((B.model and BossDisplayByModel[B.model.Name]) and (" (" .. BossDisplayByModel[B.model.Name] .. ")") or "")),
-                Duration = 3,
-                Icon = "check",
-            })
-        end
-
-        if BOSS_PLACES[game.PlaceId] then
-            -- boss completed: teleport back to the overworld (retried every GATE_COOLDOWN if it did not go through)
-            if now - B.enterAt >= GATE_COOLDOWN then
-                B.enterAt = now
-                returnToOverworld()
+    if Boss.stage == "completed" then
+        -- Auto Repeat: return to the lobby (no voting); once there, Auto Boss restarts at step 1
+        if State.AutoRepeat and game.PlaceId == BOSS_FIGHT_PLACE then
+            if Boss.returns < RETURN_MAX and now - Boss.lastReturn >= RETURN_INTERVAL then
+                Boss.returns += 1
+                Boss.lastReturn = now
+                queueReload() -- the hub reloads itself in the lobby
+                dbg("Repeat", "returning to the lobby (" .. Boss.returns .. "/" .. RETURN_MAX .. ")")
+                task.spawn(function()
+                    pcall(function()
+                        TeleportService:Teleport(BOSS_LOBBY_PLACE, LocalPlayer)
+                    end)
+                end)
             end
-        else
-            -- already in the overworld: start over (Auto Boss enters the gate again)
-            resetBossStage()
         end
         return
     end
@@ -1851,76 +1993,68 @@ end
 task.spawn(function()
     local lastStage
     while State.Running do
-        task.wait(0.5)
+        task.wait(0.1)
         if State.AutoBoss then
             local ok, err = pcall(bossStep)
             if not ok then warn("[Seoul Hub] AutoBoss error: " .. tostring(err)) end
-
-            if State.Boss.stage ~= lastStage then
-                lastStage = State.Boss.stage
+            if Boss.stage ~= lastStage then
+                lastStage = Boss.stage
+                dbg("Boss", "stage ->", Boss.stage)
             end
         end
     end
 end)
 
 ----------------------------------------------------------------
--- Tabs
+-- UI
 ----------------------------------------------------------------
 local MainSection = Window:Section({ Title = "Main", Opened = true })
 local AutoTab = MainSection:Tab({ Title = "Auto", Icon = "sparkles", Locked = false })
-
 AutoTab:Section({ Title = "Auto Farm", Box = false, Opened = true })
 
-local EnemyDropdown
-local CurrentMap = detectMap()
-local SelectedEnemyNames = {}
-
-local function currentEnemyOptions()
-    local list = {}
-    for _, e in ipairs(MapEnemies[CurrentMap] or {}) do
-        table.insert(list, e[1])
-    end
-    return list
+-- Select Map: single select, always the full list. Shared by Auto Farm AND Auto Boss (State.BossMap).
+local MapOptions, MapIdByDisplay = {}, {}
+for _, m in ipairs(MAP_DATA) do
+    table.insert(MapOptions, m.display)
+    MapIdByDisplay[m.display] = m.id
 end
 
-local function describeEnemies()
-    if CurrentMap == nil then
-        return "Map: Unknown" -- unknown map: do not show the selected enemies
-    end
-    local mapText = MapDisplay[CurrentMap]
-    local sel = (#SelectedEnemyNames == 0) and "None" or table.concat(SelectedEnemyNames, ", ")
-    return "Map: " .. mapText .. " | Selected: " .. sel
+local function describeSelectedMap()
+    local m = State.BossMap ~= "" and MapById[State.BossMap]
+    return "Selected Map : " .. (m and m.display or "None")
 end
 
-local function updateEnemyDesc()
-    pcall(function()
-        if EnemyDropdown and EnemyDropdown.SetDesc then
-            EnemyDropdown:SetDesc(describeEnemies())
-        end
-    end)
-end
+local MapDropdown
+MapDropdown = AutoTab:Dropdown({
+    Title = "Select Map",
+    Flag = "BossMapDropdown",
+    Desc = describeSelectedMap(),
+    Values = MapOptions,        -- always the full map list
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        local display = normalizeList(option)[1]
+        State.BossMap = display and MapIdByDisplay[display] or ""
+        dbg("Map", "selected:", display or "None", "(" .. State.BossMap .. ")")
+        pcall(function()
+            if MapDropdown and MapDropdown.SetDesc then
+                MapDropdown:SetDesc(describeSelectedMap())
+            end
+        end)
 
--- display names -> farm state (keeps the dropdown order so the rotation is predictable)
-local function setEnemySelection(displays)
-    local chosen = {}
-    for _, d in ipairs(displays) do chosen[d] = true end
+        -- Select Enemies follows the selected map
+        refreshDropdown()
 
-    State.TargetNames = {}
-    State.TypeOrder = {}
-    SelectedEnemyNames = {}
+        -- Auto Farm already running: travel to the newly selected map
+        if State.AutoFarm and State.BossMap ~= "" then State.NeedTravel = true end
 
-    for _, e in ipairs(AllEnemyList) do
-        if chosen[e[1]] and (CurrentMap == nil or e[3] == CurrentMap) then
-            State.TargetNames[e[2]] = true
-            table.insert(State.TypeOrder, e[2])
-            table.insert(SelectedEnemyNames, e[1])
+        if State.BossMap == "ant" then
+            WindUI:Notify({ Title = "Select Map", Content = "Ant Invasion: next update.", Duration = 3, Icon = "info" })
+        elseif State.BossMap == "champion_city" then
+            WindUI:Notify({ Title = "Select Map", Content = "Champion City is the home base: no enemies or boss.", Duration = 3, Icon = "info" })
         end
     end
-
-    State.TypeCursor = 1
-    State.LastTypeIdx = 1
-    updateEnemyDesc()
-end
+})
 
 EnemyDropdown = AutoTab:Dropdown({
     Title = "Select Enemies",
@@ -1935,45 +2069,7 @@ EnemyDropdown = AutoTab:Dropdown({
     end
 })
 
--- Map changed (you walked / teleported to another map): swap the enemy list
-local function applyMap(id)
-    if not id or id == CurrentMap then return end
-    CurrentMap = id
-
-    local options = currentEnemyOptions()
-    local valid = {}
-    for _, o in ipairs(options) do valid[o] = true end
-
-    -- keep only the selected enemies that exist on the new map
-    local keep = {}
-    for _, d in ipairs(SelectedEnemyNames) do
-        if valid[d] then table.insert(keep, d) end
-    end
-
-    pcall(function() EnemyDropdown:Refresh(options) end)
-    pcall(function()
-        if EnemyDropdown.Select then
-            EnemyDropdown:Select(keep)
-        elseif EnemyDropdown.SetValue then
-            EnemyDropdown:SetValue(keep)
-        end
-    end)
-    setEnemySelection(keep)
-
-    WindUI:Notify({
-        Title = "Map Detected",
-        Content = MapDisplay[id] .. " - enemy list updated.",
-        Duration = 3,
-        Icon = "map",
-    })
-end
-
-task.spawn(function()
-    while State.Running do
-        applyMap(detectMap()) -- ignores nil (loading screens / boss place) and unchanged maps
-        task.wait(1.5)
-    end
-end)
+startEnemyTracking()
 
 AutoTab:Toggle({
     Title = "Auto Farm",
@@ -1983,57 +2079,34 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoFarm = state
-        State.Fight = nil
-        State.TypeCursor = 1
-        if state and #State.TypeOrder == 0 then
-            WindUI:Notify({
-                Title = "Auto Farm",
-                Content = "Select at least one enemy first.",
-                Duration = 3,
-                Icon = "ban",
-            })
-        end
-        if state and not Mods.Ready then
-            WindUI:Notify({
-                Title = "Auto Farm",
-                Content = "Could not load the game modules (Packs / replicator).",
-                Duration = 5,
-                Icon = "ban",
-            })
-        end
-        if state and State.AutoBoss then
-            WindUI:Notify({
-                Title = "Auto Farm",
-                Content = "Paused while Auto Boss is on.",
-                Duration = 3,
-                Icon = "info",
-            })
-        end
-    end
-})
-
-----------------------------------------------------------------
--- Auto Boss (UI)
-----------------------------------------------------------------
-AutoTab:Section({ Title = "Auto Boss", Box = false, Opened = true })
-
-local BossDropdown
-BossDropdown = AutoTab:Dropdown({
-    Title = "Select Boss Map",
-    Flag = "BossMapDropdown",
-    Desc = "Selected: None",
-    Values = BossMapOptions,
-    Value = "",
-    Callback = function(option)
-        local display = normalizeList(option)[1]
-        State.BossMap = display and BossIdByDisplay[display] or ""
-        pcall(function()
-            if BossDropdown and BossDropdown.SetDesc then
-                BossDropdown:SetDesc("Selected: " .. (display or "None"))
+        dbg("Farm", state and "enabled" or "disabled")
+        if state then
+            if State.BossMap == "" then
+                State.NeedTravel = false
+                WindUI:Notify({ Title = "Auto Farm", Content = "Select a map first.", Duration = 3, Icon = "ban" })
+            else
+                State.NeedTravel = true -- travel to the selected map first
             end
-        end)
+        else
+            State.NeedTravel = false
+        end
     end
 })
+
+AutoTab:Toggle({
+    Title = "Auto Collect Drop",
+    Flag = "AutoCollectDropToggle",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.AutoCollectDrop = state
+        dbg("Collect", state and "enabled" or "disabled")
+    end
+})
+
+-- Auto Boss Section (uses the Select Map value above)
+AutoTab:Section({ Title = "Auto Boss", Box = false, Opened = true })
 
 AutoTab:Toggle({
     Title = "Auto Boss",
@@ -2043,1205 +2116,35 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoBoss = state
-        resetBossStage()
-
+        resetBoss()
+        dbg("Boss", state and "enabled" or "disabled")
         if state then
             startSniffer()
-            if State.BossMap == "" and not BOSS_PLACES[game.PlaceId] then
-                WindUI:Notify({
-                    Title = "Auto Boss",
-                    Content = "Select a boss map first.",
-                    Duration = 3,
-                    Icon = "ban",
-                })
+            if State.BossMap == "" then
+                WindUI:Notify({ Title = "Auto Boss", Content = "Select a map first.", Duration = 3, Icon = "ban" })
+            elseif not BossMapById[State.BossMap] or #BossMapById[State.BossMap].targets == 0 then
+                WindUI:Notify({ Title = "Auto Boss", Content = "This map has no boss yet.", Duration = 3, Icon = "info" })
             end
             if State.AutoFarm then
-                WindUI:Notify({
-                    Title = "Auto Boss",
-                    Content = "Auto Farm is paused while Auto Boss is on.",
-                    Duration = 3,
-                    Icon = "info",
-                })
+                WindUI:Notify({ Title = "Auto Boss", Content = "Auto Farm is paused while Auto Boss is on.", Duration = 3, Icon = "info" })
             end
         end
     end
 })
 
-----------------------------------------------------------------
--- Raid tab  (FULL SECTION: Raid logic + realtime enemies + card detection)
---
--- REPLACE everything from the line
---     -- RAID CARDS FIX  (one block)
--- down to and including the last loop
---     task.spawn(function() while State.Running do task.wait(0.2) ... pcall(R.step) ... end end)
--- (the lines just above "-- Summon tab") with this whole file.
-----------------------------------------------------------------
-do
-    local R = {
-        -- idle -> waitSpawn -> fighting -> (card + next stage) -> waitSpawn -> ... -> chest -> completed
-        stage = "idle",
-        stageAt = 0,
-        entered = false,        -- Entry Raid was already sent for this toggle
-        victory = false,        -- MatchResults_OutcomeBanner("victory")
-        defeat = false,
-        openedEvent = false,    -- MatchResults_Open
-        rewardShown = false,    -- ResourcesGet_Show("chest:...")
-        bossSeen = false,       -- a boss model was seen in this stage (= the boss stage)
-        stageNo = 1,            -- which stage we are in (1, 2, 3, boss stage = 4 / last)
-        stageClear = false,     -- true after the card was chosen: the stage is cleared, the next one is loading
-        isBoss = false,         -- a boss was detected in this stage = Boss Stage
-        wallAt = 0,             -- last PlayEffect "WallClose"
-        inTransition = false,   -- TeleportTransition_Begin .. _Arrive (the game moves everyone to the next stage)
-        transitionAt = 0,
-        introAt = 0,            -- last PlayEffect "EnemySpawnIntroAnimation" (a stage started)
-        introFrom = 0,
-        cometAt = 0,            -- last PlayEffect "EnemySpawnComet" (a wave is about to spawn)
-        cometPos = nil,         -- where that comet landed = where the enemies appear
-        readyAt = 0,            -- when the current stage began (Raid_ReadyNextStage sent / raid entered)
-        handledAt = 0,          -- timestamp of the last intro / comet that already reset the state
-        wasAtSpawn = false,     -- the player stood on the SpawnLocation in the previous step
-        outAt = nil,            -- since when workspace.Maps.primary is gone
-        sawEnemies = false,     -- an enemy was seen in the current stage
-        fightAt = 0,            -- when the current stage started fighting
-        noEnemiesAt = nil,
-        target = nil,           -- { model, start, lastAttack, rank, timeout }
-        skipped = setmetatable({}, { __mode = "k" }),
-        baseline = setmetatable({}, { __mode = "k" }),
-        lastVote = 0,
-        voteCount = 0,
-        seenCards = {},         -- [cardId] = tick() (card ids seen in server events)
-        offers = {},            -- [eventName] = { cards = {...}, at = tick(), event = name }
-        loggedOffer = {},
-        offerUsedAt = 0,
-        cardsSeenAt = nil,      -- since when the card screen is visible
-        uiScanAt = 0,
-        hooked = false,
-        warnedNoRaid = false,
-        -- chest phase
-        chestI = 1, chestStart = 0, cTp = false, cTries = 0, cAt = 0, clicks = 0, lastClick = 0, finishAt = 0,
-    }
-
-    local C = {
-        NO_ENEMY_WAIT = 8,      -- seconds without any enemy detected in workspace -> choose a card
-        NEXT_STAGE_WAIT = 5,    -- seconds to wait after Raid_ReadyNextStage before checking for the stage start
-        SPAWN_RADIUS = 10,      -- studs: the player counts as "standing on the SpawnLocation" inside this distance
-        SPAWN_WAIT_MAX = 8,     -- safety: no PlayEffect / intro / SpawnLocation seen this long after the wait -> look for enemies anyway
-        CARD_WAIT = 5,          -- wait this long after choosing the card, then Raid_ReadyNextStage
-        CARD_UI_WAIT = 2,       -- the card screen must stay visible this long before a card is chosen
-        BOSS_FIGHT = 300,       -- give up on one boss attack order after this many seconds
-        BOSS_STAGE_TIMEOUT = 900, -- safety: give up on the boss stage after this many seconds
-        LOBBY_SLOT = 1,         -- Lobby_SetReady(true, LOBBY_SLOT)
-        VOTE_SLOT = 2,          -- MatchResults_SetVote("retry", VOTE_SLOT)
-        FINISH_WAIT = 20,       -- after the chests: wait this long for MatchResults_Open, then finish anyway
-        INTRO_FALLBACK = 3,
-        BOSS_STAGE = 4,         -- boss stage = last stage
-        INTRO_LOOKBACK = 10,    -- first stage: an intro that fired up to this many seconds before the hub started counts
-    }
-    local CHEST_NAMES = { "World1Chest", "World1ChestRare" }
-
-    local CARDS = { "quickcast", "overload", "finisher", "elemental_fury", "killer_instinct", "second_wind", "no_respite", "grievous_wounds", "double_dose", "hold_the_line", "mend", "triage", "behind_the_shield", "giant_slayer" }
-    local CARD_KEY = {}
-    for _, id in ipairs(CARDS) do CARD_KEY[(id:gsub("_", ""))] = id end
-
-    local RAID_ORDER = { "marines", "fire_clan", "curse_city" }
-    local RAID_DISPLAY = { marines = "Marines", fire_clan = "Fire Clan", curse_city = "Curse City" }
-    local RAID_OPTIONS, RAID_ID_BY_DISPLAY = {}, {}
-    for _, id in ipairs(RAID_ORDER) do
-        table.insert(RAID_OPTIONS, RAID_DISPLAY[id])
-        RAID_ID_BY_DISPLAY[RAID_DISPLAY[id]] = id
+AutoTab:Toggle({
+    Title = "Auto Repeat",
+    Desc = "After a boss run, returns to the lobby (no voting).",
+    Flag = "AutoRepeatToggle",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.AutoRepeat = state
+        dbg("Repeat", state and "enabled" or "disabled")
     end
+})
 
-    State.RaidChoice = ""   -- marines / fire_clan / curse_city
-    State.RaidTier = 1      -- 1 - 3
-    State.AutoSolo = false
-    State.AutoRepeat = false
-
-    ------------------------------------------------ helpers
-    function R.norm(s)
-        return (tostring(s):lower():gsub("[^%w]", ""))
-    end
-
-    function R.notify(title, content, icon)
-        WindUI:Notify({ Title = title, Content = content, Duration = 3, Icon = icon or "info" })
-    end
-
-    function R.fire(name, ...)
-        local remote = waitNetworkRemote(name, 8) -- retries until the remote exists
-        if not remote then
-            warn("[Seoul Hub] Raid: remote not found: " .. name)
-            return false
-        end
-        local args = table.pack(...)
-        local ok, err = pcall(function()
-            if remote:IsA("RemoteFunction") then
-                remote:InvokeServer(table.unpack(args, 1, args.n))
-            else
-                remote:FireServer(table.unpack(args, 1, args.n))
-            end
-        end)
-        if not ok then warn("[Seoul Hub] Raid: " .. name .. " failed: " .. tostring(err)) end
-        return ok
-    end
-
-    function R.primary()
-        local maps = workspace:FindFirstChild("Maps")
-        return maps and maps:FindFirstChild("primary")
-    end
-
-    -- inside a raid = workspace.Maps.primary exists
-    function R.inRaid()
-        return R.primary() ~= nil
-    end
-
-    function R.introSeen()
-        return R.introAt > 0 and R.introAt >= R.readyAt
-    end
-
-    -- workspace.Maps.primary.SpawnLocation (where the player stands when a stage begins)
-    function R.spawnLocation()
-        local primary = R.primary()
-        if not primary then return nil end
-        local direct = primary:FindFirstChild("SpawnLocation", true)
-        if direct and direct:IsA("BasePart") then return direct end
-        for _, d in ipairs(primary:GetDescendants()) do
-            if d:IsA("SpawnLocation") then return d end
-        end
-        return nil
-    end
-
-    function R.atSpawn(root)
-        local sp = R.spawnLocation()
-        return sp ~= nil and (root.Position - sp.Position).Magnitude <= C.SPAWN_RADIUS
-    end
-
-    function R.cometSeen()
-        return R.cometAt > 0 and R.cometAt >= R.readyAt
-    end
-
-    function R.shown(d, pg)
-        local p = d.Parent
-        while p and p ~= pg do
-            if (p:IsA("GuiObject") and not p.Visible) or (p:IsA("LayerCollector") and not p.Enabled) then
-                return false
-            end
-            p = p.Parent
-        end
-        return true
-    end
-
-    ------------------------------------------------ PlayEffect
-    -- true when any argument (nested tables too) is the "EnemySpawnIntroAnimation" effect name
-    function R.hasIntro(value, depth)
-        if type(value) == "string" then
-            return value:lower():find("enemyspawnintro", 1, true) ~= nil
-        elseif type(value) == "table" and depth < 3 then
-            for k, v in pairs(value) do
-                if R.hasIntro(k, depth + 1) or R.hasIntro(v, depth + 1) then return true end
-            end
-        end
-        return false
-    end
-
-    -- called with the arguments of every PlayEffect: remembers the last effect + marks a stage intro
-    function R.onPlayEffect(args)
-        R.lastEffect = tostring(args[2] ~= nil and args[2] or args[1])
-        R.lastEffectAt = tick()
-        if args[2] == "WallClose" then R.wallAt = tick() end
-        -- EnemySpawnComet(n, "EnemySpawnComet", nil, Vector3 <- where the enemies appear, 1.35, Color3)
-        if args[2] == "EnemySpawnComet" and typeof(args[4]) == "Vector3" then
-            R.cometPos = args[4]
-            R.cometAt = tick()
-        end
-        for i = 1, args.n do
-            if R.hasIntro(args[i], 0) then
-                R.introAt = tick()
-                return
-            end
-        end
-    end
-
-    ------------------------------------------------ cards
-    function R.scanCards(value, depth)
-        if type(value) == "string" then
-            local id = CARD_KEY[R.norm(value)]
-            if id then R.seenCards[id] = tick() end
-        elseif type(value) == "table" and depth < 4 then
-            for k, v in pairs(value) do
-                R.scanCards(k, depth + 1)
-                R.scanCards(v, depth + 1)
-            end
-        end
-    end
-
-    -- every visible card (name text or frame named like the card id) that is inside a clickable button
-    function R.uiCards()
-        local out, seen = {}, {}
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if not pg then return out end
-
-        for _, d in ipairs(pg:GetDescendants()) do
-            if d:IsA("GuiObject") then
-                local id
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
-                    id = CARD_KEY[R.norm(d.Text)]
-                end
-                id = id or CARD_KEY[R.norm(d.Name)]
-
-                if id and d.Visible and d.AbsoluteSize.X > 0 and R.shown(d, pg) then
-                    -- must be clickable: itself or one of its parents is a visible button
-                    local btn = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
-                    if btn and btn.Visible and not seen[btn] then
-                        seen[btn] = true
-                        table.insert(out, { id = id, button = btn, label = d })
-                    end
-                end
-            end
-        end
-        return out
-    end
-
-    -- ids of the cards on screen
-    function R.offeredCards()
-        local ids, seen = {}, {}
-        for _, c in ipairs(R.uiCards()) do
-            if not seen[c.id] then
-                seen[c.id] = true
-                table.insert(ids, c.id)
-            end
-        end
-        return ids
-    end
-
-    function R.pressButton(btn)
-        if firesignal then
-            for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up, btn.MouseButton1Click, btn.Activated }) do
-                pcall(firesignal, sig)
-            end
-        end
-        pcall(function()
-            local inset = GuiService:GetGuiInset()
-            local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
-            local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset.Y
-            VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-            task.wait(0.05)
-            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-        end)
-    end
-
-    -- an event whose arguments contain 2 - 4 different card ids = the card offer
-    function R.captureOffer(eventName, args)
-        local ids, seen = {}, {}
-        local function walk(v, depth)
-            if type(v) == "string" then
-                local id = CARD_KEY[R.norm(v)]
-                if id and not seen[id] then
-                    seen[id] = true
-                    table.insert(ids, id)
-                end
-            elseif type(v) == "table" and depth < 4 then
-                for k, x in pairs(v) do
-                    walk(k, depth + 1)
-                    walk(x, depth + 1)
-                end
-            end
-        end
-        for i = 1, args.n do walk(args[i], 0) end
-
-        if #ids >= 2 and #ids <= 4 then
-            R.offers[eventName] = { cards = ids, at = tick(), event = eventName }
-            if not R.loggedOffer[eventName] then
-                R.loggedOffer[eventName] = true
-                print("[Seoul Hub] card offer candidate: " .. eventName .. " -> " .. table.concat(ids, ", "))
-            end
-        end
-    end
-
-    -- newest unused offer; events named card / vote / offer / choice / pick win over other events
-    function R.freshOffer()
-        local best, bestPri
-        for name, o in pairs(R.offers) do
-            if o.at > R.offerUsedAt and tick() - o.at < 60 then
-                local n = name:lower()
-                local pri = (n:find("card", 1, true) or n:find("vote", 1, true) or n:find("offer", 1, true)
-                    or n:find("choice", 1, true) or n:find("pick", 1, true)) and 1 or 0
-                if not best or pri > bestPri or (pri == bestPri and o.at > best.at) then
-                    best, bestPri = o, pri
-                end
-            end
-        end
-        return best
-    end
-
-    -- hooks every RemoteEvent once: chest ids, card ids / card offers, PlayEffect
-    function R.hook()
-        if R.hooked then return end
-        R.hooked = true
-        task.spawn(function()
-            local net = ReplicatedStorage:WaitForChild("Network", 15)
-            if not net then return end
-
-            local function hook(remote)
-                if not (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then return end
-                table.insert(State.Connections, remote.OnClientEvent:Connect(function(...)
-                    if not (State.Running and State.AutoSolo) then return end
-                    local args = table.pack(...)
-                    if remote.Name == "PlayEffect" then R.onPlayEffect(args) end
-                    for i = 1, args.n do
-                        if remote.Name ~= "AwardDrops" then scanForIds(args[i], remote.Name, 0, "arg" .. i) end
-                        R.scanCards(args[i], 0)
-                    end
-                    if remote.Name ~= "PlayEffect" and remote.Name ~= "AwardDrops" then
-                        R.captureOffer(remote.Name, args)
-                    end
-                end))
-            end
-            for _, remote in ipairs(net:GetChildren()) do hook(remote) end
-            table.insert(State.Connections, net.ChildAdded:Connect(hook))
-        end)
-    end
-
-    -- order: cards on screen -> cards from the offer event -> (last resort) random from the whole list
-    function R.voteCard()
-        local pool, src, byId = nil, nil, {}
-
-        local ui = R.uiCards()
-        if #ui > 0 then
-            pool = {}
-            for _, c in ipairs(ui) do
-                if not byId[c.id] then
-                    byId[c.id] = c
-                    table.insert(pool, c.id)
-                end
-            end
-            src = "on screen"
-        else
-            local o = R.freshOffer()
-            if o then
-                pool, src = o.cards, "event " .. o.event
-            end
-        end
-        if not pool then
-            pool, src = CARDS, "guess (no card found)"
-        end
-
-        R.offerUsedAt = tick()
-        local card = pool[math.random(#pool)]
-        R.notify("Auto Solo Raid", "Card: " .. card .. " (" .. src .. ")", "info")
-        R.fire("Raid_VoteCard", card)
-
-        -- backup: if that card is still on screen a moment later, press its button
-        if byId[card] then
-            task.delay(1.5, function()
-                if not State.Running then return end
-                for _, c in ipairs(R.uiCards()) do
-                    if c.id == card then
-                        R.pressButton(c.button)
-                        return
-                    end
-                end
-            end)
-        end
-    end
-
-    ------------------------------------------------ ECS: live entity list + teams
-    -- every entity the game knows: { model, entity, team }
-    function R.ecsEntries()
-        local out = {}
-        if not (Mods.Ready or loadMods(1)) then return out end
-        pcall(function()
-            for entity, m in Mods.Query do
-                if typeof(m) == "Instance" and m:IsA("Model") then
-                    local team
-                    pcall(function() team = Mods.World:get(entity, Mods.Components.Team) end)
-                    table.insert(out, { model = m, entity = entity, team = team })
-                end
-            end
-        end)
-        return out
-    end
-
-    -- kept for R.snapshot (fallback baseline)
-    function R.ecsModels()
-        local out = {}
-        for _, e in ipairs(R.ecsEntries()) do table.insert(out, e.model) end
-        return out
-    end
-
-    local function primitiveTeam(t)
-        local k = type(t)
-        return k == "string" or k == "number" or k == "boolean"
-    end
-
-    -- Team of the local player (cached once found). nil = unknown -> the baseline logic is used.
-    function R.myTeam(entries)
-        if R.myTeamValue ~= nil then return R.myTeamValue end
-
-        local char = LocalPlayer.Character
-        if not char then return nil end
-        for _, e in ipairs(entries) do
-            if e.team ~= nil and primitiveTeam(e.team)
-                and (e.model == char or e.model:IsDescendantOf(char) or char:IsDescendantOf(e.model)) then
-                R.myTeamValue = e.team
-                return e.team
-            end
-        end
-        return nil
-    end
-
-    -- everything that exists right now: whatever spawns AFTER the snapshot is an enemy of the new stage
-    function R.snapshot()
-        local set = snapshotEnemies() -- enemies root (+ one folder level)
-        for _, child in ipairs(workspace:GetChildren()) do
-            if child:IsA("Model") then set[child] = true end
-        end
-        for _, m in ipairs(R.ecsModels()) do set[m] = true end
-        return set
-    end
-
-    ------------------------------------------------ enemies
-    -- attack order (lower = first), the same order as Auto Boss:
-    --   0 coffins (Fire Clan)   1 marine_phone   2 marine_lieutenant   3 Snake Ninja (before the other enemies)
-    --   4 every other enemy     5 the other bosses (after the enemies)
-    function R.rankOf(name)
-        if isCoffinName(name) then return 0 end
-        local p = PRIORITY_ENEMIES[name]
-        if p then return p end
-        if isBossName(name) then return (name == SNAKE_NINJA) and 3 or 5 end
-        return 4
-    end
-
-    -- Rebuilt from scratch on EVERY call. Counts:
-    --   known names (map enemies / bosses / coffins / priority mobs)
-    --   + every ECS model whose Team differs from yours (wherever it spawns, whatever its name)
-    --   + fallback to the stage-start baseline when the team can not be read
-    -- Returns the sorted list (rank, then distance) and true if an enemy is alive but temporarily skipped.
-    function R.enemies(fromPos, now)
-        local rootInst = getEnemiesRoot()
-        local realFolder = rootInst ~= workspace
-        local found, seen = {}, {}
-        local anySkipped = false
-
-        local entries = R.ecsEntries()
-        local byModel = {}
-        for _, e in ipairs(entries) do byModel[e.model] = e end
-        local mine = R.myTeam(entries)
-
-        -- true = enemy, false = ally, nil = unknown
-        local function verdict(inst)
-            local e = byModel[inst]
-            if e and mine ~= nil and e.team ~= nil and primitiveTeam(e.team) then
-                return e.team ~= mine
-            end
-            return nil
-        end
-
-        local function consider(inst, fromEcs)
-            if not inst or seen[inst] or not inst:IsA("Model") then return end
-            if Players:GetPlayerFromCharacter(inst) then return end
-            if not isAlive(inst) then return end
-
-            local name = inst.Name
-            local known = KnownEnemyNames[name] or isBossName(name) or isCoffinName(name) or (PRIORITY_ENEMIES[name] ~= nil)
-            local v = verdict(inst)
-
-            if v == false then return end -- your own team (pets / champions)
-
-            if not known and v ~= true then
-                -- no team information: fall back to the stage-start baseline
-                if fromEcs then
-                    if R.baseline[inst] then return end
-                else
-                    if not realFolder and R.baseline[inst] then return end
-                    if not byModel[inst] and entityOfModel(inst) == nil then return end
-                end
-            end
-
-            seen[inst] = true
-
-            local s = R.skipped[inst]
-            if s and now - s < SKIP_TIME then
-                anySkipped = true
-                return
-            end
-
-            local ok, pivot = pcall(function() return inst:GetPivot() end)
-            if ok then
-                table.insert(found, {
-                    model = inst,
-                    name = name,
-                    rank = R.rankOf(name),
-                    dist = (pivot.Position - fromPos).Magnitude,
-                })
-            end
-        end
-
-        for _, child in ipairs(rootInst:GetChildren()) do
-            consider(child)
-            if child:IsA("Folder") then
-                for _, sub in ipairs(child:GetChildren()) do consider(sub) end
-            end
-        end
-        -- bosses / coffins / phone can spawn straight in workspace
-        for _, child in ipairs(workspace:GetChildren()) do
-            local n = child.Name
-            if isBossName(n) or isCoffinName(n) or PRIORITY_ENEMIES[n] then consider(child) end
-        end
-        -- Curse City: workspace.Maps.city.Enemies.VeilVessels
-        local veil = getVeilFolder()
-        if veil then
-            for _, child in ipairs(veil:GetChildren()) do consider(child) end
-        end
-        -- every enemy the game itself knows about
-        for _, e in ipairs(entries) do consider(e.model, true) end
-
-        table.sort(found, function(a, b)
-            if a.rank ~= b.rank then return a.rank < b.rank end
-            return a.dist < b.dist
-        end)
-        return found, anySkipped
-    end
-
-    -- teleport to the best target and attack it like Auto Farm. true = there is still something to fight.
-    -- The list is re-read on every call: the target is dropped as soon as it dies, stops being an enemy,
-    -- or a higher priority enemy (coffin, phone, lieutenant) shows up.
-    function R.fightStep(root, now)
-        local list, anySkipped = R.enemies(root.Position, now)
-
-        local inList = {}
-        for _, e in ipairs(list) do inList[e.model] = true end
-
-        for _, e in ipairs(list) do
-            if isBossName(e.name) then
-                R.bossSeen = true
-                if not R.isBoss then
-                    R.isBoss = true -- a boss was detected: this is the Boss Stage (stage 4 / last stage)
-                    R.notify("Auto Solo Raid", "Boss stage (stage " .. R.stageNo .. ")", "info")
-                end
-                break
-            end
-        end
-
-        local cur = R.target
-        if cur then
-            local best = list[1]
-            local better = best ~= nil and best.rank < cur.rank
-
-            if isAlive(cur.model) and inList[cur.model] and not better then
-                if now - cur.start <= cur.timeout then
-                    if now - cur.lastAttack >= REENGAGE_INTERVAL then
-                        cur.lastAttack = now
-                        attackEnemy(cur.model)
-                    end
-                    return true
-                end
-                R.skipped[cur.model] = now -- timed out: leave it for a while
-                R.target = nil
-                State.Fight = nil
-                return true
-            end
-
-            -- dead / no longer an enemy / replaced. State.Fight is kept so late AwardDrops can still be claimed.
-            R.target = nil
-        end
-
-        local t = list[1]
-        if not t then return anySkipped end
-
-        local teleported = false
-        if t.dist > TELEPORT_MIN_DIST then
-            teleported = true
-            root.CFrame = t.model:GetPivot() + Vector3.new(0, 3, 0)
-            task.wait(TELEPORT_SLEEP)
-            if not isAlive(t.model) then return true end
-        end
-
-        -- isBoss = true: AwardDrops are claimed right away
-        State.Fight = {
-            model = t.model, name = t.name, start = tick(), killed = false, killAt = 0,
-            lastDropAt = 0, dropsSinceKill = false, pending = nil, isBoss = true,
-        }
-        if teleported then task.wait(ENGAGE_SLEEP) end
-
-        if engageWithRetry(t.model, ENGAGE_RETRY_TIME) then
-            R.target = {
-                model = t.model, start = tick(), lastAttack = tick(), rank = t.rank,
-                timeout = isBossName(t.name) and C.BOSS_FIGHT or ENGAGE_TIMEOUT,
-            }
-        else
-            R.skipped[t.model] = tick()
-            State.Fight = nil
-            warn("[Seoul Hub] Raid: could not engage " .. t.name .. ", skipping it for a while"
-                .. " | modules=" .. tostring(Mods.Ready)
-                .. " | ecsEntity=" .. tostring(entityOfModel(t.model) ~= nil)
-                .. " | modErr=" .. tostring(Mods.lastErr))
-        end
-        return true
-    end
-
-    ------------------------------------------------ stage state
-    -- internal only (no UI): "Stage 2 | fighting"
-    function R.setStatus(text)
-        local label = R.isBoss and ("Boss Stage (" .. R.stageNo .. ")") or ("Stage " .. R.stageNo)
-        R.statusText = label .. " | " .. text
-    end
-
-    -- the new stage began: forget everything about the previous stage
-    function R.resetStageState()
-        R.stageClear = false
-        R.isBoss = false
-        R.bossSeen = false
-        R.sawEnemies = false
-        R.noEnemiesAt = nil
-        R.warnedNone = false
-        R.warnedIntro = false
-        R.target = nil
-        State.Fight = nil
-        R.wallAt = 0
-        table.clear(R.skipped)
-    end
-
-    ------------------------------------------------ raid flow
-    function R.begin()
-        R.stageNo = 1
-        R.stageClear = false
-        R.isBoss = false
-        R.stage = "waitSpawn"
-        R.stageAt = tick()
-        R.readyAt = R.stageAt - C.INTRO_LOOKBACK -- a comet that played just before the hub started still counts
-        R.bossSeen, R.sawEnemies = false, false
-        R.fightAt = 0
-        R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
-        R.noEnemiesAt = nil
-        R.target = nil
-        R.voteCount = 0
-        R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
-        R.finishAt = 0
-        R.baseline = R.snapshot()
-        R.setStatus("waiting for the stage start")
-    end
-
-    -- Entry Raid (once): choose the raid + tier, then ready up
-    function R.enter()
-        if State.RaidChoice == "" then
-            if not R.warnedNoRaid then
-                R.warnedNoRaid = true
-                R.notify("Auto Solo Raid", "Select a raid first.", "ban")
-            end
-            R.entered = false -- try again once a raid is selected
-            return
-        end
-        R.warnedNoRaid = false
-        queueReload() -- the hub reloads itself in the raid place
-        R.fire("Lobby_SetChosenChallenge", State.RaidChoice, State.RaidTier)
-        task.wait(1)
-        R.fire("Lobby_SetReady", true, C.LOBBY_SLOT)
-    end
-
-    -- choose a card, wait CARD_WAIT, Raid_ReadyNextStage, wait NEXT_STAGE_WAIT, then look for the enemies again
-    function R.nextStage()
-        R.voteCard()
-        R.stageClear = true
-        R.setStatus("cleared, card chosen")
-
-        task.wait(C.CARD_WAIT)
-
-        R.target = nil
-        State.Fight = nil
-        R.baseline = R.snapshot()
-        R.fire("Raid_ReadyNextStage")
-        R.readyAt = tick()
-
-        R.stageNo += 1 -- stage 1 -> 2 -> 3 ... (TeleportTransition_Begin corrects it with the real number)
-        R.setStatus("next stage, waiting " .. C.NEXT_STAGE_WAIT .. "s")
-
-        task.wait(C.NEXT_STAGE_WAIT)
-
-        R.resetStageState()
-        R.stage = "waitSpawn"
-        R.stageAt = tick()
-    end
-
-    -- The player starts every stage at the SpawnLocation, ~100 studs from the first wave: go to the
-    -- spawn comet position (where the enemies appear) as soon as a wave spawns.
-    function R.goComet(root, now)
-        if not (R.cometPos and root and R.cometAt) then return false end
-        if now - R.cometAt > 30 then return false end
-        if R.cometAt < R.readyAt then return false end -- comet of an older stage
-        if now - (R.cometGoAt or 0) < 3 then return false end
-        if (root.Position - R.cometPos).Magnitude <= 25 then return false end
-        R.cometGoAt = now
-        pcall(function() root.CFrame = CFrame.new(R.cometPos + Vector3.new(0, 4, 0)) end)
-        return true
-    end
-
-    function R.sendRetry()
-        R.lastVote = tick()
-        R.voteCount += 1
-        task.spawn(function() R.fire("MatchResults_SetVote", "retry", C.VOTE_SLOT) end)
-    end
-
-    function R.finish(failed)
-        R.notify("Auto Solo Raid", failed and "Raid ended without a clear result." or "Raid complete!", "check")
-
-        -- reset everything: back to Stage 1
-        R.stage = "completed"
-        R.stageAt = tick()
-        R.stageNo = 1
-        R.stageClear = false
-        R.isBoss = false
-        R.bossSeen = false
-        R.sawEnemies = false
-        R.noEnemiesAt = nil
-        R.warnedNone, R.warnedIntro = false, false
-        R.target = nil
-        State.Fight = nil
-        table.clear(R.skipped)
-        R.victory, R.defeat, R.openedEvent, R.rewardShown = false, false, false, false
-        R.chestI, R.cTp, R.cTries, R.cAt, R.clicks, R.lastClick = 1, false, 0, 0, 0, 0
-        R.finishAt = 0
-        R.introAt, R.cometAt, R.wallAt, R.handledAt, R.readyAt = 0, 0, 0, 0, 0
-        R.cometPos, R.cometGoAt = nil, nil
-        R.cardsSeenAt = nil
-        R.inTransition = false
-        R.wasAtSpawn = false
-        R.setStatus("cleared, back to stage 1")
-
-        if State.AutoRepeat then R.sendRetry() end
-    end
-
-    function R.chestByName(name)
-        local primary = R.primary()
-        return primary and primary:FindFirstChild(name, true)
-    end
-
-    function R.startFighting(now)
-        R.setStatus("fighting")
-        R.stage = "fighting"
-        R.fightAt = now
-        R.noEnemiesAt = nil
-        R.sawEnemies = false
-        R.bossSeen = false
-        R.warnedNone = false
-    end
-
-    function R.step()
-        local char = LocalPlayer.Character
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        local now = tick()
-
-        ---------------------------------------- not in the raid yet
-        -- workspace.Maps has primary only inside a raid
-        if R.stage == "idle" then
-            if R.inRaid() then
-                R.begin() -- in the raid: nothing to enter
-            else
-                if not R.entered then
-                    R.entered = true -- Entry Raid only once
-                    R.enter()
-                end
-                return
-            end
-        elseif not R.inRaid() then
-            -- the raid is gone (teleported out): start over from "not in a raid"
-            R.outAt = R.outAt or now
-            if now - R.outAt > 10 then
-                R.stage = "idle"
-                R.outAt = nil
-                R.target = nil
-                State.Fight = nil
-            end
-            return
-        else
-            R.outAt = nil
-        end
-        if not root then return end
-
-        -- the game is moving everyone to the next stage (TeleportTransition_Begin .. _Arrive): do nothing
-        if R.inTransition then
-            if now - R.transitionAt < 20 then return end
-            R.inTransition = false -- Arrive was missed
-        end
-
-        ---------------------------------------- stage start detection (checked in waitSpawn AND while fighting)
-        if R.stage == "waitSpawn" or R.stage == "fighting" then
-            if R.victory then R.stage = "chest"; R.chestStart = now; R.target = nil; return end
-            if R.defeat then R.finish(true) return end
-
-            local reason
-            local ev = math.max(R.introAt, R.cometAt)
-            if ev > R.handledAt and ev >= R.readyAt then
-                R.handledAt = ev
-                if R.stage == "waitSpawn" or not R.isBoss then
-                    reason = (R.introAt >= R.cometAt) and "spawn intro animation" or "PlayEffect"
-                end
-            end
-
-            local atSpawn = R.atSpawn(root)
-            if atSpawn and not R.wasAtSpawn and (R.stage == "waitSpawn" or not R.isBoss) then
-                reason = reason or "standing on the SpawnLocation" -- just arrived on the SpawnLocation
-            end
-            R.wasAtSpawn = atSpawn
-
-            if not reason and R.stage == "waitSpawn" then
-                -- realtime: any living enemy = the stage started, no need to wait for an event
-                local live = R.enemies(root.Position, now)
-                if #live > 0 then
-                    reason = "enemy detected"
-                elseif atSpawn then
-                    reason = "standing on the SpawnLocation"
-                elseif now - R.stageAt >= C.SPAWN_WAIT_MAX then
-                    reason = "timeout"
-                end
-            end
-
-            if reason then
-                R.resetStageState() -- forget target, fight, skipped enemies, enemy timers
-                R.setStatus("stage start (" .. reason .. ")")
-                R.goComet(root, now)
-                R.startFighting(now) -- find enemies in workspace -> teleport -> attack
-            end
-        end
-
-        ---------------------------------------- fighting: find target and attack
-        if R.stage == "fighting" then
-            if R.victory then
-                R.stage = "chest"
-                R.chestStart = now
-                R.target = nil
-                return
-            end
-            if R.defeat then R.finish(true) return end
-
-            local busy = R.fightStep(root, now)
-            if not busy then R.goComet(root, now) end
-            local bossStage = R.bossSeen or R.isBoss -- a boss was detected: this is the boss stage
-
-            if not busy and not R.sawEnemies and not R.warnedNone and now - R.fightAt >= 8 then
-                R.warnedNone = true
-                R.notify("Auto Solo Raid", "Waiting for enemies...", "info")
-            end
-
-            if busy then
-                R.sawEnemies = true
-                R.noEnemiesAt = nil
-                if bossStage and now - R.fightAt > C.BOSS_STAGE_TIMEOUT then R.finish(true) end
-            elseif not R.noEnemiesAt then
-                R.noEnemiesAt = now
-            elseif now - R.noEnemiesAt >= C.NO_ENEMY_WAIT then
-                if bossStage then
-                    -- boss stage: no card, no next stage, only the "victory" banner ends it
-                    -- (the chests already being there means the banner was missed)
-                    if R.chestByName(CHEST_NAMES[1]) or R.chestByName(CHEST_NAMES[2]) then
-                        R.stage = "chest"
-                        R.chestStart = now
-                    end
-                else
-                    R.nextStage() -- 8 s without enemies in workspace: choose a card + next stage
-                end
-            end
-            return
-        end
-
-        ---------------------------------------- chests: World1Chest, World1ChestRare
-        if R.stage == "chest" then
-            local name = CHEST_NAMES[R.chestI]
-
-            if not name then
-                -- every chest handled: MatchResults_Open = Raid Complete
-                if R.finishAt == 0 then R.finishAt = now end
-                if R.openedEvent then
-                    R.finish(false)
-                elseif now - R.finishAt > C.FINISH_WAIT then
-                    R.finish(true)
-                end
-                return
-            end
-
-            local chest = R.chestByName(name)
-            if not chest then
-                -- not spawned (yet): give it CHEST_GRACE seconds, then try the next one
-                if now - R.chestStart >= CHEST_GRACE then
-                    R.chestI += 1
-                    R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
-                end
-                return
-            end
-
-            if not R.cTp then
-                R.cTp = true
-                pcall(function() root.CFrame = chest:GetPivot() + Vector3.new(0, 3, 0) end)
-                R.cAt = 0
-            end
-
-            if R.rewardShown then
-                -- reward popup: tap / click anywhere
-                if now - R.lastClick >= CLICK_INTERVAL then
-                    R.lastClick = now
-                    R.clicks += 1
-                    clickAnywhere()
-                end
-                if R.clicks >= CLICK_MAX or R.openedEvent then
-                    R.rewardShown = false
-                    R.chestI += 1
-                    R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
-                end
-                return
-            end
-
-            if now - R.cAt < OPEN_RETRY then return end
-            if R.cTries >= OPEN_MAX_TRIES then
-                R.chestI += 1 -- this chest did not open, try the next one
-                R.cTp, R.cTries, R.cAt, R.clicks = false, 0, 0, 0
-                return
-            end
-            R.cTries += 1
-            R.cAt = now
-            openChest(chest, R.cTries)
-            return
-        end
-
-        ---------------------------------------- completed: Auto Repeat votes "retry" a few times
-        if R.stage == "completed" then
-            if State.AutoRepeat and R.voteCount < 4 and now - R.lastVote >= 4 then
-                R.sendRetry()
-            end
-
-            -- a new run (Auto Retry) starts with a stage intro: start over at stage 1
-            if State.AutoRepeat and R.introAt > R.stageAt and now - R.stageAt >= 3 then
-                R.begin()
-            end
-            return
-        end
-    end
-
-    -- Vote as soon as the card screen has been visible for CARD_UI_WAIT seconds
-    -- (also covers "8 s without enemies" when the enemy list is wrong / enemies linger)
-    do
-        local origStep = R.step
-
-        R.step = function()
-            if State.AutoSolo and R.inRaid() and not R.inTransition
-                and (R.stage == "waitSpawn" or R.stage == "fighting") then
-                local now = tick()
-
-                if now - R.uiScanAt >= 0.5 then
-                    R.uiScanAt = now
-                    if #R.uiCards() >= 2 then
-                        R.cardsSeenAt = R.cardsSeenAt or now
-                    else
-                        R.cardsSeenAt = nil
-                    end
-                end
-
-                if R.cardsSeenAt and now - R.cardsSeenAt >= C.CARD_UI_WAIT then
-                    R.cardsSeenAt = nil
-                    R.uiScanAt = now + 3 -- the card screen needs a moment to go away
-                    R.nextStage()        -- vote a card -> wait -> Raid_ReadyNextStage -> next stage
-                    return
-                end
-            end
-
-            return origStep()
-        end
-    end
-
-    ------------------------------------------------ events
-    -- PlayEffect(888, "EnemySpawnIntroAnimation", nil, {id = ..., __entityModel = true}, Animations.movement.<mob>.spawnIn)
-    connectNetworkEvent("PlayEffect", function(...)
-        R.onPlayEffect(table.pack(...))
-    end)
-
-    -- TeleportTransition_Begin(id, {gamemodeId = "raid", activityId = "curse_city/1/2"}) .. TeleportTransition_Arrive(false)
-    connectNetworkEvent("TeleportTransition_Begin", function(id, info)
-        if type(info) == "table" and info.gamemodeId and info.gamemodeId ~= "raid" then return end
-        R.inTransition = true
-        R.transitionAt = tick()
-
-        -- activityId = "<raid>/<tier>/<stage>": the stage we are moving to ("curse_city/1/2" = stage 2)
-        local act = type(info) == "table" and tostring(info.activityId or "") or ""
-        local parts = {}
-        for part in act:gmatch("[^/]+") do table.insert(parts, part) end
-        local n = parts[3] and tonumber(parts[3])
-        if n and n >= 1 then
-            R.stageNo = n
-            R.setStatus(R.stage == "waitSpawn" and "waiting for the spawn" or "moving to the next stage")
-        end
-    end)
-    connectNetworkEvent("TeleportTransition_Arrive", function()
-        R.inTransition = false
-    end)
-
-    -- MatchResults_OutcomeBanner("victory", nil)
-    connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
-        if not State.AutoSolo then return end
-        local o = tostring(outcome):lower()
-        if o == "victory" then
-            R.victory = true
-        elseif o:find("defeat") or o:find("lose") or o:find("fail") then
-            R.defeat = true
-        end
-    end)
-
-    -- ResourcesGet_Show({items}, {popupId = "chest:<uuid>"}): the chest was opened
-    connectNetworkEvent("ResourcesGet_Show", function(items, info)
-        if not State.AutoSolo then return end
-        local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
-        if R.stage == "chest" and popupId:find("^chest:") then
-            R.rewardShown = true
-            R.clicks = 0
-            R.lastClick = 0
-        end
-    end)
-
-    -- MatchResults_Open(nil): Raid Complete (also drives Auto Repeat when Auto Solo Raid is off)
-    connectNetworkEvent("MatchResults_Open", function()
-        R.openedEvent = true
-        if State.AutoRepeat and not State.AutoSolo and tick() - R.lastVote > 4 then
-            task.delay(1, function()
-                if State.Running and State.AutoRepeat then R.sendRetry() end
-            end)
-        end
-    end)
-
-    ------------------------------------------------ UI
-    local RaidTab = MainSection:Tab({ Title = "Raid", Icon = "sword", Locked = false })
-
-    RaidTab:Section({ Title = "Lobby", Box = false, Opened = true })
-
-    local RaidDropdown
-    RaidDropdown = RaidTab:Dropdown({
-        Title = "Select Raid",
-        Flag = "RaidChoiceDropdown",
-        Desc = "Selected: None",
-        Values = RAID_OPTIONS,
-        Value = "",
-        Multi = false,
-        Callback = function(option)
-            local display = normalizeList(option)[1]
-            State.RaidChoice = display and RAID_ID_BY_DISPLAY[display] or ""
-            pcall(function()
-                if RaidDropdown and RaidDropdown.SetDesc then
-                    RaidDropdown:SetDesc("Selected: " .. (display or "None"))
-                end
-            end)
-        end
-    })
-
-    RaidTab:Slider({
-        Title = "Select Tier",
-        Flag = "RaidTierSlider",
-        Desc = "Raid tier (1 - 3).",
-        Step = 1,
-        Value = { Min = 1, Max = 3, Default = 1 },
-        Callback = function(value)
-            local n = tonumber(value)
-            if n then State.RaidTier = math.clamp(math.floor(n), 1, 3) end
-        end
-    })
-
-    RaidTab:Button({
-        Title = "Create Lobby",
-        Locked = false,
-        Callback = function()
-            if State.RaidChoice == "" then
-                R.notify("Create Lobby", "Select a raid first.", "ban")
-                return
-            end
-            task.spawn(function()
-                if R.fire("Lobby_SetChosenChallenge", State.RaidChoice, State.RaidTier) then
-                    R.notify("Create Lobby", RAID_DISPLAY[State.RaidChoice] .. " - tier " .. State.RaidTier, "check")
-                end
-            end)
-        end
-    })
-
-    RaidTab:Section({ Title = "Auto", Box = false, Opened = true })
-
-    RaidTab:Toggle({
-        Title = "Auto Solo Raid",
-        Flag = "AutoSoloRaidToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoSolo = state
-            R.stage = "idle"
-            R.entered = false
-            R.target = nil
-            R.warnedNoRaid = false
-            State.Fight = nil
-            if state then
-                R.hook()
-                if State.AutoFarm or State.AutoBoss then
-                    R.notify("Auto Solo Raid", "Turn off Auto Farm / Auto Boss while the raid runs.", "info")
-                end
-            end
-        end
-    })
-
-    RaidTab:Toggle({
-        Title = "Auto Retry",
-        Flag = "AutoRepeatRaidToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoRepeat = state
-        end
-    })
-
-    RaidTab:Button({
-        Title = "Dump Cards (F9)",
-        Desc = "Prints the card screen and card events. Use it when the cards are on screen.",
-        Locked = false,
-        Callback = function()
-            print("==== [Seoul Hub] Cards ====")
-
-            local ui = R.uiCards()
-            print("Cards on screen (inside a button): " .. #ui)
-            for _, c in ipairs(ui) do
-                print("  " .. c.id .. "\n     label : " .. c.label:GetFullName() .. "\n     button: " .. c.button:GetFullName())
-            end
-
-            print("Card events (2 - 4 card ids in one event):")
-            local any = false
-            for name, o in pairs(R.offers) do
-                any = true
-                print(("  %s (%.0fs ago): %s"):format(name, tick() - o.at, table.concat(o.cards, ", ")))
-            end
-            if not any then print("  none yet (turn Auto Solo Raid on before the cards appear)") end
-
-            -- raw: visible texts inside any gui that looks like a card / vote screen
-            print("Visible texts in card / vote / raid guis:")
-            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-            local count = 0
-            if pg then
-                for _, d in ipairs(pg:GetDescendants()) do
-                    if count >= 80 then break end
-                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and d.Text ~= "" and R.shown(d, pg) then
-                        local path = d:GetFullName():lower()
-                        if path:find("card") or path:find("vote") or path:find("raid") or path:find("upgrade") or path:find("choose") then
-                            count += 1
-                            print("  " .. d:GetFullName() .. "  =  " .. d.Text)
-                        end
-                    end
-                end
-            end
-            R.notify("Dump Cards", #ui .. " card(s) on screen, details in F9.", "info")
-        end
-    })
-
-    ------------------------------------------------ loop (0.2 s)
-    task.spawn(function()
-        while State.Running do
-            task.wait(0.2)
-            if State.AutoSolo then
-                local ok, err = pcall(R.step)
-                if not ok then warn("[Seoul Hub] Raid error: " .. tostring(err)) end
-            end
-        end
-    end)
-end
 
 ----------------------------------------------------------------
 -- Summon tab
