@@ -1,7 +1,7 @@
-local GameName = "Anime Champions X"
+local GameName = "Anime Champions X [NEW]"
 local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionX.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionsXAdmin.lua"
 
 -- Add all your Lobby and Dungeon Place IDs to this list
 local ALLOWED_PLACES = {
@@ -50,6 +50,8 @@ local State = {
 
     -- Auto Farm
     AutoFarm = false,
+    NeedTravel = false,
+    BossMap = "",
 
     -- Auto Rejoin
     AutoRejoin = false,
@@ -266,7 +268,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v1.0",
+    Title = "v3.2",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
@@ -409,16 +411,23 @@ local MAP_DATA = {
         { "veil_vessel_2", "Veil Vessel 2" },
         { "veil_vessel_3", "Veil Vessel 3" },
     } },
-    { id = "ant", display = "Ant Invasion", enemies = {} }, -- next update
+    { id = "ant", display = "Ant Invasion", enemies = {
+        { "worker_ant", "Worker Ant" },
+        { "spitter_ant", "Ant Spitter" },
+        { "soldier_ant", "Soldier Ant" },
+        { "spitter_ant_awakened", "Ant Spitter (Awakened)" },
+        { "soldier_ant_awakened", "Soldier Ant (Awakened)" },
+        { "guard_ant", "Royal Guard" },
+    } },
 }
 
 local STRONG = {
     alien3 = true, marine_medic = true,
     fire_jonin = true, lightning_jonin = true, nature_jonin = true, water_jonin = true,
-    malformed_curse = true,
+    malformed_curse = true, guard_ant = true
 }
 
-local STRONG_RADIUS = 45      -- studs: "near a strong enemy"
+local STRONG_RADIUS = 5      -- studs: "near a strong enemy"
 local KILL_TIMEOUT = 90       -- seconds to wait for one enemy to die
 local DROP_TIMEOUT = 20       -- seconds to wait for drops to clear
 
@@ -461,12 +470,12 @@ end
 -- Dropdown helpers
 ----------------------------------------------------------------
 function currentEnemyOptions()
+    -- always the enemy list of the map chosen in "Select Map" ({} until a map is selected)
     local out = {}
-    local map = State.CurrentMap and MapById[State.CurrentMap]
+    local map = State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]
     if map then
         for _, e in ipairs(map.enemies) do table.insert(out, e[2]) end
     end
-    -- map not detected yet: stays {} until enemies are seen
     return out
 end
 
@@ -481,7 +490,7 @@ local function selectedDisplayList()
 end
 
 function describeEnemies()
-    local mapName = State.CurrentMap and MapById[State.CurrentMap].display or "Not detected"
+    local mapName = (State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]) and MapById[State.BossMap].display or "None"
     local sel = selectedDisplayList()
     return ("Map: %s\nSelected Enemies: %s"):format(mapName, #sel > 0 and table.concat(sel, ", ") or "None")
 end
@@ -590,7 +599,7 @@ local function setMap(mapId, source)
     State.CurrentMap = mapId
     dbg("Map", "map set to", MapById[mapId].display, "(" .. mapId .. ") via", source)
     if source ~= "cache" then saveMapCache(mapId) end
-    refreshDropdown()
+    -- the enemy dropdown follows the "Select Map" dropdown now, not the detected map
 end
 
 local function tryRegister(inst)
@@ -799,7 +808,7 @@ local function attackEnemy(model)
 end
 
 local ENGAGE_RETRY_TIME = 12   -- keep trying to find the remote / pack and engage for this many seconds
-local REENGAGE_INTERVAL = 8    -- no kill yet: send the attack order again every N seconds
+local REENGAGE_INTERVAL = 0.1    -- no kill yet: send the attack order again every N seconds
 local TELEPORT_SLEEP = 0     -- sleep after teleporting
 local ENGAGE_SLEEP = 0       -- sleep before looking for the remote and engaging
 
@@ -1068,13 +1077,58 @@ local function farmStep()
     dbg("Farm", "next target")
 end
 
+-- Step 1 of Auto Farm: travel to the selected map, then wait 3 s for the map and entities to load
+local OVERWORLD_PLACE = 78266264678775
+local TRAVEL_LOAD_WAIT = 2
+
+local function travelToSelectedMap()
+    local id = State.BossMap
+    State.NeedTravel = false
+    if id == "" or not MapById[id] then return end
+    if game.PlaceId ~= OVERWORLD_PLACE then
+        dbg("Farm", "not in the overworld, skipping map travel")
+        return
+    end
+
+    State.FarmBusy = true -- pause the drop collector while we travel
+    local remote = waitNetworkRemote("Overworld_Travel", 5)
+    if not remote then
+        dbg("Farm", "Overworld_Travel remote not found")
+        State.FarmBusy = false
+        return
+    end
+
+    dbg("Farm", "traveling to", MapById[id].display, "(" .. id .. ")")
+    local ok, res = pcall(function()
+        if remote:IsA("RemoteFunction") then
+            return remote:InvokeServer(id)
+        end
+        remote:FireServer(id)
+    end)
+    if ok then
+        dbg("Farm", "Overworld_Travel returned:", res)
+    else
+        dbg("Farm", "Overworld_Travel failed:", res)
+    end
+
+    dbg("Farm", "waiting", TRAVEL_LOAD_WAIT, "s for the map and entities to load")
+    task.wait(TRAVEL_LOAD_WAIT)
+    State.FarmBusy = false
+end
+
 task.spawn(function()
     while State.Running do
         task.wait()
         if State.AutoFarm and not State.AutoBoss then
-            local ok, err = pcall(farmStep)
-            State.FarmBusy = false
-            if not ok then warn("[Seoul Hub] AutoFarm error: " .. tostring(err)) task.wait(1) end
+            if State.NeedTravel then
+                local ok, err = pcall(travelToSelectedMap)
+                State.FarmBusy = false
+                if not ok then warn("[Seoul Hub] Travel error: " .. tostring(err)) end
+            else
+                local ok, err = pcall(farmStep)
+                State.FarmBusy = false
+                if not ok then warn("[Seoul Hub] AutoFarm error: " .. tostring(err)) task.wait(1) end
+            end
         end
     end
 end)
@@ -1727,6 +1781,50 @@ local MainSection = Window:Section({ Title = "Main", Opened = true })
 local AutoTab = MainSection:Tab({ Title = "Auto", Icon = "sparkles", Locked = false })
 AutoTab:Section({ Title = "Auto Farm", Box = false, Opened = true })
 
+-- Select Map: single select, always the full list. Shared by Auto Farm AND Auto Boss (State.BossMap).
+local MapOptions, MapIdByDisplay = {}, {}
+for _, m in ipairs(MAP_DATA) do
+    table.insert(MapOptions, m.display)
+    MapIdByDisplay[m.display] = m.id
+end
+
+local function describeSelectedMap()
+    local m = State.BossMap ~= "" and MapById[State.BossMap]
+    return "Selected Map : " .. (m and m.display or "None")
+end
+
+local MapDropdown
+MapDropdown = AutoTab:Dropdown({
+    Title = "Select Map",
+    Flag = "BossMapDropdown",
+    Desc = describeSelectedMap(),
+    Values = MapOptions,        -- always the full map list
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        local display = normalizeList(option)[1]
+        State.BossMap = display and MapIdByDisplay[display] or ""
+        dbg("Map", "selected:", display or "None", "(" .. State.BossMap .. ")")
+        pcall(function()
+            if MapDropdown and MapDropdown.SetDesc then
+                MapDropdown:SetDesc(describeSelectedMap())
+            end
+        end)
+
+        -- Select Enemies follows the selected map
+        refreshDropdown()
+
+        -- Auto Farm already running: travel to the newly selected map
+        if State.AutoFarm and State.BossMap ~= "" then State.NeedTravel = true end
+
+        if State.BossMap == "ant" then
+            WindUI:Notify({ Title = "Select Map", Content = "Ant Invasion: next update.", Duration = 3, Icon = "info" })
+        elseif State.BossMap == "champion_city" then
+            WindUI:Notify({ Title = "Select Map", Content = "Champion City is the home base: no enemies or boss.", Duration = 3, Icon = "info" })
+        end
+    end
+})
+
 EnemyDropdown = AutoTab:Dropdown({
     Title = "Select Enemies",
     Flag = "TargetEnemiesDropdown",
@@ -1751,6 +1849,16 @@ AutoTab:Toggle({
     Callback = function(state)
         State.AutoFarm = state
         dbg("Farm", state and "enabled" or "disabled")
+        if state then
+            if State.BossMap == "" then
+                State.NeedTravel = false
+                WindUI:Notify({ Title = "Auto Farm", Content = "Select a map first.", Duration = 3, Icon = "ban" })
+            else
+                State.NeedTravel = true -- travel to the selected map first
+            end
+        else
+            State.NeedTravel = false
+        end
     end
 })
 
@@ -1766,42 +1874,8 @@ AutoTab:Toggle({
     end
 })
 
--- Auto Boss Section
+-- Auto Boss Section (uses the Select Map value above)
 AutoTab:Section({ Title = "Auto Boss", Box = false, Opened = true })
-
-local BossMapOptions, BossIdByDisplay = {}, {}
-for _, m in ipairs(BOSS_MAPS) do
-    table.insert(BossMapOptions, m.display)
-    BossIdByDisplay[m.display] = m.id
-end
-
-local BossMapDropdown
-local function describeBossMap()
-    local m = State.BossMap ~= "" and BossMapById[State.BossMap]
-    return "Selected Map : " .. (m and m.display or "None")
-end
-
-BossMapDropdown = AutoTab:Dropdown({
-    Title = "Select Map",
-    Flag = "BossMapDropdown",
-    Desc = describeBossMap(),
-    Values = BossMapOptions,   -- always the full map list
-    Value = "",
-    Multi = false,
-    Callback = function(option)
-        local display = normalizeList(option)[1]
-        State.BossMap = display and BossIdByDisplay[display] or ""
-        dbg("Boss", "map selected:", display or "None", "(" .. State.BossMap .. ")")
-        pcall(function()
-            if BossMapDropdown and BossMapDropdown.SetDesc then
-                BossMapDropdown:SetDesc(describeBossMap())
-            end
-        end)
-        if State.BossMap == "ant" then
-            WindUI:Notify({ Title = "Auto Boss", Content = "Ant Invasion: next update.", Duration = 3, Icon = "info" })
-        end
-    end
-})
 
 AutoTab:Toggle({
     Title = "Auto Boss",
@@ -1817,6 +1891,8 @@ AutoTab:Toggle({
             startSniffer()
             if State.BossMap == "" then
                 WindUI:Notify({ Title = "Auto Boss", Content = "Select a map first.", Duration = 3, Icon = "ban" })
+            elseif not BossMapById[State.BossMap] or #BossMapById[State.BossMap].targets == 0 then
+                WindUI:Notify({ Title = "Auto Boss", Content = "This map has no boss yet.", Duration = 3, Icon = "info" })
             end
             if State.AutoFarm then
                 WindUI:Notify({ Title = "Auto Boss", Content = "Auto Farm is paused while Auto Boss is on.", Duration = 3, Icon = "info" })
