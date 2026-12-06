@@ -1269,6 +1269,7 @@ local BOSS_MAPS = {
     { id = "ant", display = "Ant Invasion", targets = {
         { "king_ant", "Ant King", "boss" },
         { "ant_egg", "Ant Egg", "egg" },
+        { "ant_egg_awakened", "Ant Egg Awakened", "egg" },
         { "ant_egg_sac", "Ant Egg", "ignore" },
     } },
 }
@@ -2259,25 +2260,42 @@ do
     ------------------------------------------------------------
     -- Raid keys
     ------------------------------------------------------------
+    -- first number in the text ("12", "1,200", "3/10" -> 3)
     local function parseNumber(label)
-        if not (label and label:IsA("TextLabel")) then return nil end
-        local digits = label.Text:gsub("[^%d]", "")
-        return tonumber(digits)
+        if not (label and (label:IsA("TextLabel") or label:IsA("TextButton"))) then return nil end
+        local text = (label.Text:gsub(",", ""))
+        return tonumber(text:match("%d+"))
     end
 
+    -- Reads the Raid Key balance from every place it can show up and returns the highest value
+    -- (nil when none of them exist). The exact paths come first, then a recursive search by name,
+    -- because the GUIs can live under a different parent, or not be loaded at all in the raid place.
     local function getRaidKeys()
         local pg = getPlayerGui()
-        local a = parseNumber(findPath(pg, "RaidSelect", "RaidSelect", "Window", "HeaderRight", "Keys", "RaidKeys", "Content", "Balance", "Amount"))
+        if not pg then return nil end
 
-        local cards = findPath(pg, "Store", "StoreWindow", "Window", "Content", "StoreList", "Scroller", "Content", "Cards")
-        local b
-        if cards then
-            local keyCard = cards:FindFirstChild("raid_keys") or cards:FindFirstChild("raid_keysHoldings")
-            b = parseNumber(keyCard and keyCard:FindFirstChild("Amount", true))
+        local labels = {}
+        local function add(l) if l then table.insert(labels, l) end end
+
+        -- RaidSelect ... Keys.RaidKeys.Content.Balance.Amount
+        add(findPath(pg, "RaidSelect", "RaidSelect", "Window", "HeaderRight", "Keys", "RaidKeys", "Content", "Balance", "Amount"))
+        local raidKeys = pg:FindFirstChild("RaidKeys", true)
+        local balance = raidKeys and raidKeys:FindFirstChild("Balance", true)
+        add(balance and balance:FindFirstChild("Amount", true))
+
+        -- Store ... Cards.raid_keys (Holdings.challenge_key.Count.Amount)
+        local card = pg:FindFirstChild("raid_keys", true) or pg:FindFirstChild("raid_keysHoldings", true)
+        if card then
+            local key = card:FindFirstChild("challenge_key", true)
+            add((key or card):FindFirstChild("Amount", true))
         end
 
-        if a and b then return math.max(a, b) end
-        return a or b
+        local best
+        for _, l in ipairs(labels) do
+            local n = parseNumber(l)
+            if n and (not best or n > best) then best = n end
+        end
+        return best
     end
 
     ------------------------------------------------------------
@@ -2462,12 +2480,21 @@ do
         local std = waitForChest("World1Chest", 10)
         if std then claimChest(std) end
 
-        -- Raid keys are checked AFTER the standard chest
+        -- Raid keys are checked AFTER the standard chest (poll a few seconds: the label can update late)
         task.wait(1.5)
-        local keys = getRaidKeys()
+        local keys
+        local readUntil = tick() + 3
+        repeat
+            keys = getRaidKeys()
+            if keys ~= nil then break end
+            task.wait(0.5)
+        until tick() >= readUntil or not (State.Running and State.AutoRaid)
+
         if keys == nil then
-            warn("[Seoul Hub] Could not read Raid Keys, skipping World1ChestRare.")
-            keys = 0
+            -- the key labels do not exist in this place: try the rare chest anyway,
+            -- the server simply refuses it when there are no keys
+            warn("[Seoul Hub] Raid Keys label not found, trying World1ChestRare anyway.")
+            keys = 1
         end
 
         if keys > 0 then
