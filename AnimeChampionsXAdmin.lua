@@ -2371,8 +2371,16 @@ do
                 task.wait(0.1)
             end
             if R.rewardAt ~= before then
-                task.wait(0.5)
-                clickAnywhere() -- dismiss the reward popup
+                -- reward popup is up: wait POPUP_DELAY, then tap to dismiss (same as Auto Boss)
+                task.wait(POPUP_DELAY)
+                local taps = 0
+                repeat
+                    clickAnywhere()
+                    taps += 1
+                    task.wait(CLICK_INTERVAL)
+                -- keep tapping while a "tap / click / continue" element is still on screen
+                until taps >= math.max(CLICK_MAX, 1) and (findTapElement() == nil or taps >= 5)
+                    or not (State.Running and State.AutoRaid)
                 return true
             end
         end
@@ -2412,23 +2420,19 @@ do
     -- Retry / Next tier vote
     ------------------------------------------------------------
     local function handleVote(now, primary)
-        if now - R.lastVote >= 4 and (State.AutoRetry or State.AutoNextTier) and R.votes < 25 then
-            R.lastVote = now
-            R.votes += 1
-            if State.AutoNextTier then
-                fireNetwork("MatchResults_SetVote", "next", 2)
-            elseif State.AutoRetry then
-                fireNetwork("MatchResults_SetVote", "retry", 1)
-            end
+        if not (State.AutoRetry or State.AutoNextTier) then return end
+
+        if State.AutoNextTier then
+            fireNetwork("MatchResults_SetVote", "next", 2)
+        else
+            fireNetwork("MatchResults_SetVote", "retry", 1)
         end
 
-        -- the run is over once the raid map is gone for a few seconds after voting
-        if R.votes >= 1 and not primary then
-            R.gone = R.gone or now
-            if now - R.gone > 3 then resetRun() end
-        else
-            R.gone = nil
-        end
+        -- vote sent: reset the whole raid state so the next run starts clean
+        -- (stage, target, victory flag, card vote, chest state, RaidCompleted = false)
+        resetRun()
+        State.FarmBusy = false
+        R.lastLobby = now -- grace period: do not create a lobby while the game reloads the raid
     end
 
     ------------------------------------------------------------
