@@ -2063,10 +2063,6 @@ AutoTab:Toggle({
 ----------------------------------------------------------------
 -- Raid tab
 ----------------------------------------------------------------
-----------------------------------------------------------------
--- Raid tab (replaces the old "Raid tab" block, up to the Summon tab)
--- Wrapped in do ... end so it does not use up the 200-local limit of the main chunk.
-----------------------------------------------------------------
 do
     ------------------------------------------------------------
     -- Data
@@ -2289,17 +2285,42 @@ do
     -- Priority: Enemy Tools > Regular Enemies > Boss 2 > Egg > Main Boss (pickBossPack),
     -- filtered to the selected raid's map through mapAllowed (State.RaidMapId).
     ------------------------------------------------------------
+    -- Same rule as Auto Farm: a pack is done when every kill event arrived, nobody is alive any more,
+    -- or a kill was seen and no further kill follows within KILL_GRACE (no waiting for corpses to despawn)
+    local function packDone(g)
+        local kills = State.KillCount - g.killsAtStart
+        if kills >= g.total or not anyAlive(g.members) then return true end
+        return kills >= 1 and tick() - State.KillAt >= KILL_GRACE
+    end
+
     local function combat(hrp)
         local now = tick()
+
+        -- 1. current pack finished: blacklist every member (so its corpses are never re-picked) and move on
+        local cur = R.target
+        if cur and packDone(cur) then
+            blacklistPack(cur, 3)
+            R.target = nil
+            cur = nil
+            if State.AutoCollectDrop then
+                State.FarmBusy = false
+                local limit = tick() + 6
+                while State.Running and State.AutoRaid and tick() < limit and activeDropCount() > 0 do
+                    task.wait(0.05)
+                end
+            end
+        end
+
+        -- 2. next pack (blacklisted models / packs are skipped by pickBossPack)
         local t = pickBossPack(hrp.Position)
         if not t then
             R.target = nil
             State.FarmBusy = false
-            return false
+            return cur ~= nil
         end
 
-        local cur = R.target
-        if cur and anyAlive(cur.members) and cur.prio <= t.prio then
+        -- keep fighting the current pack unless a higher-priority one appeared
+        if cur and cur.prio <= t.prio then
             State.FarmBusy = true
             if now - cur.lastAttack >= BOSS_REENGAGE then
                 cur.lastAttack = now
@@ -2308,21 +2329,14 @@ do
             return true
         end
 
-        -- previous pack just died: let the drop collector run for a moment
-        if cur and State.AutoCollectDrop then
-            R.target = nil
-            State.FarmBusy = false
-            local limit = tick() + 6
-            while State.Running and State.AutoRaid and tick() < limit and activeDropCount() > 0 do
-                task.wait(0.1)
-            end
-        end
-
+        -- 3. ONE teleport + ONE engage for the whole pack
         State.FarmBusy = true
         teleportToPack(hrp, t)
         task.wait(TELEPORT_SLEEP)
         if not anyAlive(t.members) then return true end
 
+        t.killsAtStart = State.KillCount
+        t.total = #t.members
         if engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
             t.lastAttack = tick()
             R.target = t
@@ -2649,7 +2663,6 @@ do
         end
     })
 end
-
 ----------------------------------------------------------------
 -- Summon tab
 ----------------------------------------------------------------
