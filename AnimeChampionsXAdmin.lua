@@ -372,7 +372,6 @@ Home:Button({
 -- Enemy database
 ----------------------------------------------------------------
 local MAP_DATA = {
-    { id = "champion_city", display = "Champion City", enemies = {} }, -- home base, no enemies
     { id = "alien", display = "Blue Planet", enemies = {
         { "alien_recruit", "Alien Recruit" },
         { "alien1", "Alien Gunner" },
@@ -1973,10 +1972,6 @@ MapDropdown = AutoTab:Dropdown({
 
         -- Auto Farm already running: travel to the newly selected map
         if State.AutoFarm and State.BossMap ~= "" then State.NeedTravel = true end
-
-        if State.BossMap == "champion_city" then
-            WindUI:Notify({ Title = "Select Map", Content = "Champion City is the home base: no enemies or boss.", Duration = 3, Icon = "info" })
-        end
     end
 })
 
