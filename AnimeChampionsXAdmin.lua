@@ -2063,10 +2063,6 @@ AutoTab:Toggle({
 ----------------------------------------------------------------
 -- Raid tab
 ----------------------------------------------------------------
-----------------------------------------------------------------
--- Raid tab (replaces the old "Raid tab" block, up to the Summon tab)
--- Wrapped in do ... end so it does not use up the 200-local limit of the main chunk.
-----------------------------------------------------------------
 do
     ------------------------------------------------------------
     -- Data
@@ -2247,6 +2243,16 @@ do
             end
         end
         return next(available) -- nothing in the priority lists: take any supported card
+    end
+
+    -- PlayerGui.RaidIntermission.RaidIntermission.NextStage.Action.Ready.Button.ContentFrame.Label
+    -- shows "Next Stage" once the card vote is done and the stage can be advanced
+    local function nextStageReady()
+        local lbl = findPath(getPlayerGui(), "RaidIntermission", "RaidIntermission", "NextStage", "Action", "Ready", "Button", "ContentFrame", "Label")
+        return lbl ~= nil
+            and lbl:IsA("TextLabel")
+            and isShown(lbl)
+            and lbl.Text:lower():find("next stage", 1, true) ~= nil
     end
 
     ------------------------------------------------------------
@@ -2463,16 +2469,19 @@ do
 
         -- 3. intermission: pause farming, vote a card, advance
         local active, available = readIntermission()
-        if active then
-            State.FarmBusy = true
-            if not R.voted then
+        local nextReady = nextStageReady()
+        if active or nextReady then
+            State.FarmBusy = true -- farming stays paused for the whole intermission
+            if active and not R.voted then
+                -- 1. vote a card
                 local card = pickCard(available, stage)
                 if card then
                     R.voted = true
                     R.voteAt = now
                     fireNetwork("Raid_VoteCard", card)
                 end
-            elseif now - R.voteAt >= 1.5 and now - R.lastReady >= 3 then
+            elseif nextReady and now - R.lastReady >= 2 then
+                -- 2. the "Next Stage" button is visible: advance
                 R.lastReady = now
                 fireNetwork("Raid_ReadyNextStage")
             end
