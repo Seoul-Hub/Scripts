@@ -2117,6 +2117,7 @@ do
         R.votes = 0
         R.gone = nil
         R.rewardAt = R.rewardAt or 0
+        R.tpKey, R.tpAt = nil, 0
         R.claiming = false
         State.RaidCompleted = false
     end
@@ -2303,6 +2304,9 @@ do
     -- Priority: Enemy Tools > Regular Enemies > Boss 2 > Egg > Main Boss (pickBossPack),
     -- filtered to the selected raid's map through mapAllowed (State.RaidMapId).
     ------------------------------------------------------------
+    local TELEPORT_SKIP_DIST = 12   -- already this close to the army: no teleport
+    local TELEPORT_SAME_TIME = 5    -- do not teleport to the same army again within this many seconds
+
     -- Army = every member entity that shares one pack (Packs.packOf), 1-4 enemies.
     -- groupPacks() runs ONE pass over Mods.Query (entity -> model), resolves each entity's pack with
     -- Mods.Packs.packOf(entity) and groups the members of the same pack into a single army.
@@ -2359,8 +2363,16 @@ do
         end
 
         State.FarmBusy = true
-        teleportToPack(hrp, t)
-        task.wait(TELEPORT_SLEEP)
+
+        -- ONE teleport per army: skip it when we are already standing on the army, or when this same
+        -- army was teleported to a moment ago (e.g. re-picked after the kill-grace / blacklist expired)
+        local nearArmy = (hrp.Position - t.nearest.pos).Magnitude <= TELEPORT_SKIP_DIST
+        local sameArmy = R.tpKey == t.key and tick() - R.tpAt < TELEPORT_SAME_TIME
+        if not (nearArmy or sameArmy) then
+            teleportToPack(hrp, t)
+            R.tpKey, R.tpAt = t.key, tick()
+            task.wait(TELEPORT_SLEEP)
+        end
         if not anyAlive(t.members) then return true end
 
         if not engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
