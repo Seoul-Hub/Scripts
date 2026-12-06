@@ -268,7 +268,7 @@ Window:CreateTopbarButton("DiscordButton", "link", function()
 end, 990)
 
 Window:Tag({
-    Title = "v3.3",
+    Title = "v1.0",
     Icon = "github",
     Color = Color3.fromHex("#191970"),
     Radius = 10,
