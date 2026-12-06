@@ -2043,7 +2043,6 @@ AutoTab:Toggle({
 
 AutoTab:Toggle({
     Title = "Auto Repeat",
-    Desc = "After a boss run, returns to the lobby (no voting).",
     Flag = "AutoRepeatToggle",
     Icon = "circle-check-big",
     Type = "Checkbox",
