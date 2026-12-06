@@ -2063,6 +2063,10 @@ AutoTab:Toggle({
 ----------------------------------------------------------------
 -- Raid tab
 ----------------------------------------------------------------
+----------------------------------------------------------------
+-- Raid tab (replaces the old "Raid tab" block, up to the Summon tab)
+-- Wrapped in do ... end so it does not use up the 200-local limit of the main chunk.
+----------------------------------------------------------------
 do
     ------------------------------------------------------------
     -- Data
@@ -2190,6 +2194,7 @@ do
     end
 
     local function enterRaid()
+        queueReload() -- the hub reloads itself in the raid place after the teleport
         -- Lobby_SetReady:FireServer(true, 1)
         return fireNetwork("Lobby_SetReady", true, 1)
     end
