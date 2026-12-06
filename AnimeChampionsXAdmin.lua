@@ -615,7 +615,6 @@ local function tryRegister(inst)
     Enemies[inst] = id
     local m = EnemyMap[id]
     MapCounts[m] = (MapCounts[m] or 0) + 1
-    dbg("Detect", "spawned", inst.Name, "->", EnemyById[id], "(" .. id .. ")")
 
     if m ~= State.CurrentMap and MapCounts[m] > (MapCounts[State.CurrentMap] or 0) then
         setMap(m, "enemy detection")
@@ -625,7 +624,7 @@ end
 local function unregister(inst)
     local id = Enemies[inst]
     if not id then return end
-    dbg("Detect", "despawned", inst.Name)
+
     Enemies[inst] = nil
     State.Blacklist[inst] = nil
     local m = EnemyMap[id]
@@ -654,7 +653,6 @@ function startEnemyTracking()
             local c = workspace:FindFirstChild(name)
             if c then
                 for _, inst in ipairs(c:GetDescendants()) do tryRegister(inst) end
-                dbg("Detect", "priority scan:", name, "| tracked:", countEnemies())
             end
         end
 
@@ -662,7 +660,6 @@ function startEnemyTracking()
             tryRegister(child)
             for _, inst in ipairs(child:GetChildren()) do tryRegister(inst) end
         end
-        dbg("Detect", "shallow scan done | tracked:", countEnemies())
 
         local t0 = os.clock()
         for _, inst in ipairs(workspace:GetDescendants()) do
@@ -673,7 +670,6 @@ function startEnemyTracking()
                 if not State.Running then return end
             end
         end
-        dbg("Detect", "full scan done | tracked:", countEnemies())
     end)
 end
 
@@ -750,7 +746,6 @@ local function engagePack(pack)
 
     local remote = waitNetworkRemote("EngagePack", 3)
     if not remote then
-        dbg("Engage", "EngagePack remote not found")
         return false
     end
 
@@ -764,7 +759,6 @@ local function engagePack(pack)
         task.wait(0.01)
     end
     if not id then
-        dbg("Engage", "get_server_entity returned nothing")
         return false
     end
 
@@ -773,7 +767,6 @@ local function engagePack(pack)
     else
         remote:FireServer(id)
     end
-    dbg("Engage", "EngagePack sent, server entity", id)
     return true
 end
 
@@ -804,7 +797,6 @@ local function attackEnemy(model)
             return true
         end
     else
-        dbg("Engage", "no ECS entity for", model.Name)
     end
     return firePrompts(model)
 end
@@ -940,13 +932,7 @@ end
 
 local function engagePackGroup(group)
     task.wait(ENGAGE_SLEEP)
-    dbg("Farm", "engaging pack of", #group.members, "enemies")
     local ok = engageGroupWithRetry(group, ENGAGE_RETRY_TIME)
-    if ok then
-        dbg("Farm", "attack order sent")
-    else
-        dbg("Farm", "could not engage (modules ready:", Mods.Ready, "| pack:", group.pack ~= nil, "| err:", Mods.lastErr, ")")
-    end
     return ok
 end
 
@@ -968,11 +954,16 @@ State.KillCount = 0
 connectNetworkEvent("KillXP_Gained", function()
     State.KillAt = tick()
     State.KillCount += 1
-    dbg("Farm", "kill event received | total:", State.KillCount)
 end)
 
-local skipLogged = {}
-local lastIdleLog = 0
+
+-- Auto Farm state debug: prints once every time the state changes (Finding target, Teleporting, Attacking, ...)
+local FarmStateName
+local function setFarmState(name)
+    if FarmStateName == name then return end
+    FarmStateName = name
+    dbg("Farm", "state ->", name)
+end
 
 -- Valid packs for Auto Farm, nearest first:
 --   keep  : at least one member is a selected enemy
@@ -1006,13 +997,8 @@ local function buildFarmPacks(fromPos)
             end
 
             if hasSelected then
-                if strongName then
-                    if not skipLogged[g.key] then
-                        skipLogged[g.key] = true
-                        dbg("Farm", "skipped pack of", #g.members, "- unselected strong enemy inside:", strongName)
-                    end
-                else
-                    skipLogged[g.key] = nil
+                -- an unselected Strong Enemy inside the pack skips the whole army
+                if not strongName then
                     table.insert(valid, g)
                 end
             end
@@ -1041,14 +1027,12 @@ local function addDrop(inst)
     if not (inst:IsA("Model") or inst:IsA("BasePart")) then return end
     Drops[inst] = true
     DropCount += 1
-    dbg("Drop", "appeared | live drops:", DropCount)
 end
 
 local function removeDrop(inst)
     if not Drops[inst] then return end
     Drops[inst] = nil
     DropCount -= 1
-    dbg("Drop", "removed | live drops:", DropCount)
 end
 
 table.insert(State.Connections, workspace.DescendantAdded:Connect(addDrop))
@@ -1099,7 +1083,6 @@ task.spawn(function()
             local hrp = getRoot()
             if hrp then
                 if current and not Drops[current] then
-                    dbg("Collect", "drop collected | remaining:", activeDropCount())
                     current = nil
                 end
 
@@ -1107,13 +1090,12 @@ task.spawn(function()
                     local drop = nearestDrop(hrp.Position)
                     if drop then
                         current, currentAt, lastTp = drop, tick(), 0
-                        dbg("Collect", "going to drop | remaining:", activeDropCount())
+                        setFarmState("Collecting drops")
                     end
                 end
 
                 if current then
                     if tick() - currentAt > DROP_STUCK then
-                        dbg("Collect", "drop stuck, ignoring it")
                         DropIgnored[current] = true
                         current = nil
                     elseif tick() - lastTp >= 0.1 then
@@ -1132,6 +1114,7 @@ end)
 -- Auto Farm helper: after a kill, give the collector a moment to pick everything up,
 -- then return the instant the last drop is gone (only used when Auto Collect Drop is on)
 local function waitForDropsCleared()
+    setFarmState("Collecting drops")
     local appear = tick() + DROP_APPEAR
     while State.Running and State.AutoFarm and State.AutoCollectDrop and activeDropCount() == 0 and tick() < appear do
         task.wait()
@@ -1143,7 +1126,6 @@ local function waitForDropsCleared()
         if activeDropCount() == 0 then
             emptySince = emptySince or tick()
             if tick() - emptySince >= DROP_SETTLE then
-                dbg("Farm", "all drops gone, next target")
                 return
             end
         else
@@ -1158,36 +1140,35 @@ local function farmStep()
     if not hrp then return end
 
     if next(State.SelectedIds) == nil then
-        if tick() - lastIdleLog > 5 then lastIdleLog = tick() dbg("Farm", "no enemies selected") end
+        setFarmState("Idle - no enemies selected")
         task.wait(0.15)
         return
     end
 
     local packs = buildFarmPacks(hrp.Position)
     if #packs == 0 then
-        if tick() - lastIdleLog > 5 then lastIdleLog = tick() dbg("Farm", "no valid packs, waiting for spawns") end
+        setFarmState("Finding target")
         task.wait(0.15)
         return
     end
 
     local group = packs[1]
     State.FarmBusy = true -- pauses the drop collector while we teleport / fight
-    dbg("Farm", "pack found:", #group.members, "enemies [" .. packNames(group) .. "]", ("%.0f studs"):format(group.dist), "| valid packs:", #packs)
 
     -- ONE teleport for the whole pack (onto its nearest member, no offset)
+    setFarmState("Teleporting to target")
     teleportToPack(hrp, group)
-    dbg("Farm", "teleported to pack")
     task.wait(TELEPORT_SLEEP)
     if not anyAlive(group.members) then return end
 
     -- ONE engage for the whole pack
+    setFarmState("Attacking")
     if not engagePackGroup(group) then
+        setFarmState("Engage failed, finding next target")
         blacklistPack(group, 10)
-        dbg("Farm", "engage failed, blacklisting pack for 10s, next pack")
         return
     end
 
-    dbg("Farm", "fighting, waiting for the pack to die")
     local total = #group.members
     local deadline = tick() + KILL_TIMEOUT
     local lastAttack = tick()
@@ -1204,7 +1185,6 @@ local function farmStep()
     while State.Running and State.AutoFarm and tick() < deadline and not packDone() do
         if tick() - lastAttack >= REENGAGE_INTERVAL then
             lastAttack = tick()
-            dbg("Farm", "no kill yet, re-sending attack order")
             engageGroup(group)
         end
         task.wait()
@@ -1212,18 +1192,17 @@ local function farmStep()
     if not (State.Running and State.AutoFarm) then return end
 
     if not packDone() then
-        dbg("Farm", "kill timeout, blacklisting pack")
+        setFarmState("Kill timeout, finding next target")
         blacklistPack(group, 10)
         return
     end
 
     -- pack cleared: never re-pick its corpses while they are still in workspace
     blacklistPack(group, 3)
-    dbg("Farm", "pack defeated")
+    setFarmState("Target defeated")
 
     State.FarmBusy = false
     if State.AutoCollectDrop then waitForDropsCleared() end
-    dbg("Farm", "next pack")
 end
 
 -- Step 1 of Auto Farm: travel to the selected map, then wait for the map and entities to load
@@ -1234,33 +1213,22 @@ local function travelToSelectedMap()
     local id = State.BossMap
     State.NeedTravel = false
     if id == "" or not MapById[id] then return end
-    if game.PlaceId ~= OVERWORLD_PLACE then
-        dbg("Farm", "not in the overworld, skipping map travel")
-        return
-    end
+    if game.PlaceId ~= OVERWORLD_PLACE then return end
 
     State.FarmBusy = true -- pause the drop collector while we travel
+    setFarmState("Traveling to map")
     local remote = waitNetworkRemote("Overworld_Travel", 5)
     if not remote then
-        dbg("Farm", "Overworld_Travel remote not found")
         State.FarmBusy = false
         return
     end
 
-    dbg("Farm", "traveling to", MapById[id].display, "(" .. id .. ")")
     local ok, res = pcall(function()
         if remote:IsA("RemoteFunction") then
             return remote:InvokeServer(id)
         end
         remote:FireServer(id)
     end)
-    if ok then
-        dbg("Farm", "Overworld_Travel returned:", res)
-    else
-        dbg("Farm", "Overworld_Travel failed:", res)
-    end
-
-    dbg("Farm", "waiting", TRAVEL_LOAD_WAIT, "s for the map and entities to load")
     task.wait(TRAVEL_LOAD_WAIT)
     State.FarmBusy = false
 end
@@ -1380,7 +1348,6 @@ local function unregisterBossModel(inst)
     if not info then return end
     BossModels[inst] = nil
     State.Blacklist[inst] = nil
-    dbg("Boss", "despawned", info.display)
 end
 
 table.insert(State.Connections, workspace.DescendantAdded:Connect(registerBossModel))
@@ -2079,6 +2046,7 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoFarm = state
+        FarmStateName = nil
         dbg("Farm", state and "enabled" or "disabled")
         if state then
             if State.BossMap == "" then
