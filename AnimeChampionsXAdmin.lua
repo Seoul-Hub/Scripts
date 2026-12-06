@@ -2285,64 +2285,112 @@ do
     -- Priority: Enemy Tools > Regular Enemies > Boss 2 > Egg > Main Boss (pickBossPack),
     -- filtered to the selected raid's map through mapAllowed (State.RaidMapId).
     ------------------------------------------------------------
-    -- Same rule as Auto Farm: a pack is done when every kill event arrived, nobody is alive any more,
-    -- or a kill was seen and no further kill follows within KILL_GRACE (no waiting for corpses to despawn)
-    local function packDone(g)
-        local kills = State.KillCount - g.killsAtStart
-        if kills >= g.total or not anyAlive(g.members) then return true end
-        return kills >= 1 and tick() - State.KillAt >= KILL_GRACE
-    end
-
-    local function combat(hrp)
+    -- Army = every member entity that shares one pack (Packs.packOf), 1-4 enemies.
+    -- groupPacks() runs ONE pass over Mods.Query (entity -> model), resolves each entity's pack with
+    -- Mods.Packs.packOf(entity) and groups the members of the same pack into a single army.
+    -- Armies are sorted by priority (Tools > Enemies > Boss 2 > Egg > Boss), then by distance to the player.
+    local function pickArmy(fromPos)
         local now = tick()
+        cleanPackBlacklist(now)
 
-        -- 1. current pack finished: blacklist every member (so its corpses are never re-picked) and move on
-        local cur = R.target
-        if cur and packDone(cur) then
-            blacklistPack(cur, 3)
-            R.target = nil
-            cur = nil
-            if State.AutoCollectDrop then
-                State.FarmBusy = false
-                local limit = tick() + 6
-                while State.Running and State.AutoRaid and tick() < limit and activeDropCount() > 0 do
-                    task.wait(0.05)
-                end
-            end
+        local items, seen = {}, {}
+        local function add(model, prio, name)
+            if seen[model] or BossIgnoreNames[model.Name] or not isAlive(model) then return end
+            local exp = State.Blacklist[model]
+            if exp and now < exp then return end
+            local pos = getInstancePos(model)
+            if not pos then return end
+            seen[model] = true
+            table.insert(items, { model = model, pos = pos, prio = prio, name = name })
         end
 
-        -- 2. next pack (blacklisted models / packs are skipped by pickBossPack)
-        local t = pickBossPack(hrp.Position)
+        for model, info in pairs(BossModels) do
+            if mapAllowed(info.map) then add(model, info.prio, info.display) end
+        end
+        for model, id in pairs(Enemies) do
+            if mapAllowed(EnemyMap[id]) then add(model, REGULAR_ENEMY_PRIORITY, EnemyById[id]) end
+        end
+        if #items == 0 then return nil end
+
+        local armies = {}
+        for _, g in ipairs(groupPacks(items, fromPos)) do
+            if not packBlocked(g.key, now) then
+                g.prio = math.huge
+                for _, m in ipairs(g.members) do
+                    if m.prio < g.prio then g.prio = m.prio end
+                end
+                table.insert(armies, g)
+            end
+        end
+        table.sort(armies, function(a, b)
+            if a.prio ~= b.prio then return a.prio < b.prio end
+            return a.dist < b.dist
+        end)
+        return armies[1]
+    end
+
+    -- ONE teleport + ONE EngagePack (pack server id) per army, then straight on to the next army
+    -- the moment it is done: every kill event arrived, nobody alive, or a kill was seen and no further
+    -- kill follows within KILL_GRACE. No sleeps after a kill unless Auto Collect Drop is on.
+    local function combat(hrp)
+        local t = pickArmy(hrp.Position)
         if not t then
             R.target = nil
             State.FarmBusy = false
-            return cur ~= nil
+            return false
         end
 
-        -- keep fighting the current pack unless a higher-priority one appeared
-        if cur and cur.prio <= t.prio then
-            State.FarmBusy = true
-            if now - cur.lastAttack >= BOSS_REENGAGE then
-                cur.lastAttack = now
-                engageGroup(cur)
-            end
-            return true
-        end
-
-        -- 3. ONE teleport + ONE engage for the whole pack
         State.FarmBusy = true
         teleportToPack(hrp, t)
         task.wait(TELEPORT_SLEEP)
         if not anyAlive(t.members) then return true end
 
-        t.killsAtStart = State.KillCount
-        t.total = #t.members
-        if engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
-            t.lastAttack = tick()
-            R.target = t
-            R.hadTarget = true
-        else
+        if not engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
             blacklistPack(t, 10)
+            return true
+        end
+        R.hadTarget = true
+        R.target = t
+
+        local killsAtStart, total = State.KillCount, #t.members
+        local function done()
+            local kills = State.KillCount - killsAtStart
+            if kills >= total or not anyAlive(t.members) then return true end
+            return kills >= 1 and tick() - State.KillAt >= KILL_GRACE
+        end
+
+        local deadline = tick() + KILL_TIMEOUT
+        local lastAttack, lastCheck = tick(), tick()
+        while State.Running and State.AutoRaid and tick() < deadline and not done() do
+            local n = tick()
+            if n - lastAttack >= BOSS_REENGAGE then
+                lastAttack = n
+                engageGroup(t)
+            end
+            if n - lastCheck >= 0.3 then
+                lastCheck = n
+                if R.victory or nextStageReady() or readIntermission() then break end
+                local h = getRoot()
+                local better = h and pickArmy(h.Position)
+                if better and better.prio < t.prio then break end -- a higher-priority army appeared
+            end
+            task.wait()
+        end
+
+        R.target = nil
+        if done() then
+            blacklistPack(t, 3) -- never re-pick its corpses
+        elseif tick() >= deadline then
+            blacklistPack(t, 10)
+        end
+
+        -- drops: only wait when Auto Collect Drop is on
+        if State.AutoCollectDrop and State.Running and State.AutoRaid then
+            State.FarmBusy = false
+            local limit = tick() + 6
+            while State.Running and State.AutoRaid and tick() < limit and activeDropCount() > 0 do
+                task.wait()
+            end
         end
         return true
     end
@@ -2530,19 +2578,21 @@ do
                     claimRewards()
                 end
             end
-            return
+            return fighting
         end
 
         -- 5. stages 1-3: auto farm
         R.victory = false
-        combat(hrp)
+        return combat(hrp)
     end
 
     task.spawn(function()
         while State.Running do
-            task.wait(0.2)
+            local busy = false
             if State.AutoRaid and not State.AutoBoss then
-                local ok, err = pcall(raidStep)
+                local ok, res = pcall(raidStep)
+                busy = ok and res == true -- just fought an army: go straight to the next one
+                local err = res
                 if not ok then
                     State.FarmBusy = false
                     R.claiming = false
@@ -2550,6 +2600,7 @@ do
                     task.wait(1)
                 end
             end
+            task.wait(busy and 0 or 0.2)
         end
     end)
 
@@ -2663,6 +2714,7 @@ do
         end
     })
 end
+
 ----------------------------------------------------------------
 -- Summon tab
 ----------------------------------------------------------------
