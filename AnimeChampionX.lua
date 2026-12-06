@@ -1,9 +1,7 @@
 local GameName = "Anime Champions X"
 local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
 
--- Raw URL of THIS script. Needed so the hub reloads itself after a teleport
--- (entering a boss gate, auto rejoin). Leave the placeholder to disable that.
-local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionsXAdmin.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionX.lua"
 
 -- Add all your Lobby and Dungeon Place IDs to this list
 local ALLOWED_PLACES = {
