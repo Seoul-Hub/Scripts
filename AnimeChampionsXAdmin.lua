@@ -1269,6 +1269,7 @@ local BOSS_MAPS = {
     { id = "ant", display = "Ant Invasion", targets = {
         { "king_ant", "Ant King", "boss" },
         { "ant_egg", "Ant Egg", "egg" },
+        { "ant_egg_awakened", "Ant Egg Awakened", "egg" },
         { "ant_egg_sac", "Ant Egg", "ignore" },
     } },
 }
