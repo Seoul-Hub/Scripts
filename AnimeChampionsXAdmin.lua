@@ -442,12 +442,6 @@ for _, map in ipairs(MAP_DATA) do
     end
 end
 
-local function dbg(tag, ...)
-    local parts = table.pack(...)
-    for i = 1, parts.n do parts[i] = tostring(parts[i]) end
-    print(("[Seoul Hub][%s] %s"):format(tag, table.concat(parts, " ")))
-end
-
 State.CurrentMap = nil          -- detected map id
 State.SelectedIds = {}          -- [internalId] = true
 State.Blacklist = {}            -- [model] = expiry tick (kept for cleanup compatibility)
@@ -511,18 +505,13 @@ function setEnemySelection(list)
         local id = DisplayToId[display]
         if id then
             State.SelectedIds[id] = true
-            dbg("Select", "picked", display, "(" .. id .. ")")
-        else
-            dbg("Select", "unknown display name ignored:", display)
         end
     end
-    dbg("Select", "selection now:", table.concat(selectedDisplayList(), ", "))
     updateDesc()
 end
 
 local function refreshDropdown()
     local values = currentEnemyOptions()
-    dbg("Map", "populating dropdown with", #values, "enemies")
     pcall(function()
         if EnemyDropdown and EnemyDropdown.Refresh then EnemyDropdown:Refresh(values) end
     end)
@@ -532,7 +521,6 @@ local function refreshDropdown()
     for id in pairs(State.SelectedIds) do
         if not valid[id] then
             State.SelectedIds[id] = nil
-            dbg("Select", "dropped (not in this map):", id)
         end
     end
     pcall(function()
@@ -599,7 +587,6 @@ end
 local function setMap(mapId, source)
     if mapId == State.CurrentMap then return end
     State.CurrentMap = mapId
-    dbg("Map", "map set to", MapById[mapId].display, "(" .. mapId .. ") via", source)
     if source ~= "cache" then saveMapCache(mapId) end
     -- the enemy dropdown follows the "Select Map" dropdown now, not the detected map
 end
@@ -644,7 +631,6 @@ function startEnemyTracking()
 
     local cached = loadMapCache()
     if cached then
-        dbg("Map", "provisional map from cache:", MapById[cached].display)
         setMap(cached, "cache")
     end
 
@@ -709,16 +695,12 @@ local function loadMods(timeout)
 end
 
 loadMods(3)
-if Mods.Ready then
-    dbg("ECS", "game modules loaded")
-else
-    warn("[Seoul Hub] Game modules not ready yet, retrying in the background...")
+if not Mods.Ready then
     task.spawn(function()
         while State.Running and not Mods.Ready do
             loadMods(5)
             if not Mods.Ready then task.wait(2) end
         end
-        if Mods.Ready then dbg("ECS", "game modules loaded (after retry)") end
     end)
 end
 
@@ -796,7 +778,6 @@ local function attackEnemy(model)
         if engagePack(entity) then
             return true
         end
-    else
     end
     return firePrompts(model)
 end
@@ -936,14 +917,6 @@ local function engagePackGroup(group)
     return ok
 end
 
-local function packNames(group)
-    local names = {}
-    for _, m in ipairs(group.members) do
-        table.insert(names, m.name or (m.id and EnemyById[m.id]) or m.model.Name)
-    end
-    return table.concat(names, ", ")
-end
-
 ----------------------------------------------------------------
 -- Auto Farm state machine
 ----------------------------------------------------------------
@@ -956,13 +929,22 @@ connectNetworkEvent("KillXP_Gained", function()
     State.KillCount += 1
 end)
 
-
--- Auto Farm state debug: prints once every time the state changes (Finding target, Teleporting, Attacking, ...)
+-- Farm state log: prints ONLY when the state changes to a new one (never on repeated loop ticks).
+-- Allowed states:
+--   Idle - no enemies selected
+--   Traveling to map
+--   Finding target: no valid pack is available.
+--   Teleporting to target
+--   Attacking
+--   Target defeated
+--   Collecting drops
+--   Engage failed, finding next target
+--   Kill timeout, finding next target
 local FarmStateName
 local function setFarmState(name)
     if FarmStateName == name then return end
     FarmStateName = name
-    dbg("Farm", "state ->", name)
+    print("[Seoul Hub] " .. name)
 end
 
 -- Valid packs for Auto Farm, nearest first:
@@ -1147,7 +1129,7 @@ local function farmStep()
 
     local packs = buildFarmPacks(hrp.Position)
     if #packs == 0 then
-        setFarmState("Finding target")
+        setFarmState("Finding target: no valid pack is available.")
         task.wait(0.15)
         return
     end
@@ -1223,7 +1205,7 @@ local function travelToSelectedMap()
         return
     end
 
-    local ok, res = pcall(function()
+    pcall(function()
         if remote:IsA("RemoteFunction") then
             return remote:InvokeServer(id)
         end
@@ -1340,7 +1322,6 @@ local function registerBossModel(inst)
     local info = BossInfo[inst.Name]
     if not info then return end
     BossModels[inst] = info
-    dbg("Boss", "detected", info.display, "(" .. info.name .. ")", "| kind:", info.kind, "| priority:", info.prio)
 end
 
 local function unregisterBossModel(inst)
@@ -1451,7 +1432,6 @@ end)
 connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
     if not State.AutoBoss then return end
     local o = tostring(outcome):lower()
-    dbg("Boss", "OutcomeBanner:", o)
     if o == "victory" then
         Boss.victory = true
     elseif o:find("defeat") or o:find("lose") or o:find("fail") then
@@ -1460,10 +1440,8 @@ connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
 end)
 
 -- ResourcesGet_Show: the reward popup (after OpenChest) -> wait POPUP_DELAY, then tap to dismiss
-connectNetworkEvent("ResourcesGet_Show", function(items, info)
+connectNetworkEvent("ResourcesGet_Show", function()
     if not State.AutoBoss then return end
-    local popupId = type(info) == "table" and tostring(info.popupId or "") or ""
-    dbg("Boss", "ResourcesGet_Show:", popupId)
     if Boss.stage == "opening" or Boss.stage == "chest" then
         Boss.rewardShown = true
         Boss.rewardAt = tick()
@@ -1476,7 +1454,6 @@ connectNetworkEvent("MatchResults_Open", function()
     if not State.AutoBoss then return end
     if Boss.stage == "idle" and game.PlaceId ~= BOSS_FIGHT_PLACE then return end
     State.BossComplete = true
-    dbg("Boss", "MatchResults_Open -> BossComplete = true")
 end)
 
 ----------------------------------------------------------------
@@ -1605,18 +1582,15 @@ end
 local function openChest(chest, attempt)
     local remote = getNetworkRemote("OpenChest")
     if not remote then
-        dbg("Boss", "OpenChest remote not found")
         return false
     end
 
     local cands = chestCandidates(chest)
     if #cands == 0 then
-        if attempt == 1 then dbg("Boss", "no chest id found yet") end
         return chest and firePrompts(chest) or false
     end
 
     local pick = cands[((attempt - 1) % #cands) + 1]
-    dbg("Boss", "OpenChest attempt", attempt, "| id:", pick.id, "| from:", pick.src)
     pcall(function() remote:FireServer(pick.id) end)
     return true
 end
@@ -1708,11 +1682,9 @@ local function enterBossGate(mapId)
     task.spawn(function()
         local remote = waitNetworkRemote("ChallengeBoss", 10)
         if not remote then
-            dbg("Boss", "ChallengeBoss remote not found, retrying")
             Boss.enterAt = 0
             return
         end
-        dbg("Boss", "entering boss gate:", mapId)
 
         -- ChallengeBoss:InvokeServer(mapId) -> success (bool), info (table | string)
         -- A refusal looks like: false, { template = "{name} isn't in this world", args = { name = ... } }
@@ -1729,37 +1701,30 @@ local function enterBossGate(mapId)
         local ok, res, info = callGate()
 
         if isWorldMismatch(ok, res, info) then
-            dbg("Boss", "boss is not in this world, traveling to", mapId, "first")
-
             -- a. travel to the selected map, wait 1.5 s
             local travel = waitNetworkRemote("Overworld_Travel", 5)
             if not travel then
-                dbg("Boss", "Overworld_Travel remote not found, retrying later")
                 Boss.enterAt = tick() - GATE_COOLDOWN + 3
                 return
             end
-            local tok, tres = pcall(function()
+            pcall(function()
                 if travel:IsA("RemoteFunction") then
                     return travel:InvokeServer(mapId)
                 end
                 travel:FireServer(mapId)
             end)
-            dbg("Boss", tok and "Overworld_Travel returned:" or "Overworld_Travel failed:", tres)
             task.wait(1.5)
 
             -- b. retry ChallengeBoss to enter the boss gate
-            dbg("Boss", "retrying ChallengeBoss:", mapId)
             ok, res, info = callGate()
         end
 
         if ok then
-            dbg("Boss", "ChallengeBoss returned:", res, info)
             if res == false then
                 -- still refused (e.g. world not ready yet): retry in ~3s
                 Boss.enterAt = tick() - GATE_COOLDOWN + 3
             end
         else
-            dbg("Boss", "ChallengeBoss failed:", res)
             Boss.enterAt = tick() - GATE_COOLDOWN + 3 -- retry in ~3s
         end
     end)
@@ -1771,7 +1736,6 @@ local function finishBoss(failed)
     Boss.target = nil
     if not Boss.notified then
         Boss.notified = true
-        dbg("Boss", failed and "run ended without a clear result" or "boss run complete")
         WindUI:Notify({
             Title = "Auto Boss",
             Content = failed and "Boss run ended without a clear result." or "Boss completed!",
@@ -1803,7 +1767,6 @@ local function bossStep()
             end
             local t = pickBossPack(hrp.Position)
             if t then
-                dbg("Boss", "fight started | first pack:", t.name, "| priority:", t.prio)
                 Boss.stage = "fighting"
                 Boss.start = now
                 State.BossComplete = false
@@ -1817,7 +1780,6 @@ local function bossStep()
         State.FarmBusy = true -- pauses the drop collector
 
         if Boss.victory then
-            dbg("Boss", "victory -> chest")
             Boss.stage = "chest"
             Boss.chestStart = now
             State.FarmBusy = false
@@ -1825,7 +1787,6 @@ local function bossStep()
         end
         if Boss.defeat then finishBoss(true) return end
         if now - Boss.start > BOSS_TIMEOUT then
-            dbg("Boss", "fight timed out")
             finishBoss(true)
             return
         end
@@ -1838,7 +1799,6 @@ local function bossStep()
             if Boss.hadTarget then
                 Boss.noTargetAt = Boss.noTargetAt or now
                 if now - Boss.noTargetAt >= 8 then
-                    dbg("Boss", "no packs left and no victory banner, looking for the chest")
                     Boss.stage = "chest"
                     Boss.chestStart = now
                     State.FarmBusy = false
@@ -1853,7 +1813,6 @@ local function bossStep()
         if cur and anyAlive(cur.members) and cur.prio <= t.prio then
             if now - cur.lastAttack >= BOSS_REENGAGE then
                 cur.lastAttack = now
-                dbg("Boss", "re-sending attack order on", cur.name)
                 engageGroup(cur)
             end
             return
@@ -1866,7 +1825,6 @@ local function bossStep()
         end
 
         -- ONE teleport to the pack, ONE engage for the whole pack (same as Auto Farm)
-        dbg("Boss", "pack:", t.name, "| members:", #t.members, "| priority:", t.prio, ("| %.0f studs"):format(t.dist))
         teleportToPack(hrp, t)
         task.wait(TELEPORT_SLEEP)
         if not anyAlive(t.members) then return end
@@ -1875,10 +1833,8 @@ local function bossStep()
             Boss.hadTarget = true
             t.lastAttack = tick()
             Boss.target = t
-            dbg("Boss", "attack order sent on", t.name)
         else
             blacklistPack(t, 10)
-            dbg("Boss", "could not engage", t.name, "- blacklisted for 10s")
         end
         return
     end
@@ -1888,20 +1844,17 @@ local function bossStep()
         local chest = findChest()
         if not chest then
             if now - Boss.chestStart >= CHEST_GRACE and #chestCandidates(nil) > 0 then
-                dbg("Boss", "no chest model, opening by id")
                 Boss.chest = nil
                 Boss.stage = "opening"
                 Boss.openAt, Boss.openTries = 0, 0
                 return
             end
             if now - Boss.chestStart > CHEST_WAIT then
-                dbg("Boss", "chest not found after the victory")
                 finishBoss(true)
             end
             return
         end
 
-        dbg("Boss", "chest found:", chest.Name)
         if hrp then pcall(function() hrp.CFrame = chest:GetPivot() end) end
         Boss.chest = chest
         Boss.stage = "opening"
@@ -1914,11 +1867,10 @@ local function bossStep()
         if State.BossComplete then finishBoss(false) return end
 
         if Boss.rewardShown then
-            -- step 7: wait POPUP_DELAY after ResourcesGet_Show, then tap to dismiss
+            -- wait POPUP_DELAY after ResourcesGet_Show, then tap to dismiss
             if now - Boss.rewardAt >= POPUP_DELAY and now - Boss.lastClick >= CLICK_INTERVAL then
                 Boss.lastClick = now
                 Boss.clicks += 1
-                dbg("Boss", "tapping to dismiss the reward popup (" .. Boss.clicks .. ")")
                 clickAnywhere()
             end
             if Boss.clicks >= CLICK_MAX then finishBoss(false) end
@@ -1927,7 +1879,6 @@ local function bossStep()
 
         if now - Boss.openAt < OPEN_RETRY then return end
         if Boss.openTries >= OPEN_MAX_TRIES then
-            dbg("Boss", "chest did not open, continuing anyway")
             finishBoss(true)
             return
         end
@@ -1945,7 +1896,6 @@ local function bossStep()
                 Boss.returns += 1
                 Boss.lastReturn = now
                 queueReload() -- the hub reloads itself in the lobby
-                dbg("Repeat", "returning to the lobby (" .. Boss.returns .. "/" .. RETURN_MAX .. ")")
                 task.spawn(function()
                     pcall(function()
                         TeleportService:Teleport(BOSS_LOBBY_PLACE, LocalPlayer)
@@ -1958,16 +1908,11 @@ local function bossStep()
 end
 
 task.spawn(function()
-    local lastStage
     while State.Running do
         task.wait(0.1)
         if State.AutoBoss then
             local ok, err = pcall(bossStep)
             if not ok then warn("[Seoul Hub] AutoBoss error: " .. tostring(err)) end
-            if Boss.stage ~= lastStage then
-                lastStage = Boss.stage
-                dbg("Boss", "stage ->", Boss.stage)
-            end
         end
     end
 end)
@@ -2002,7 +1947,6 @@ MapDropdown = AutoTab:Dropdown({
     Callback = function(option)
         local display = normalizeList(option)[1]
         State.BossMap = display and MapIdByDisplay[display] or ""
-        dbg("Map", "selected:", display or "None", "(" .. State.BossMap .. ")")
         pcall(function()
             if MapDropdown and MapDropdown.SetDesc then
                 MapDropdown:SetDesc(describeSelectedMap())
@@ -2046,8 +1990,7 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoFarm = state
-        FarmStateName = nil
-        dbg("Farm", state and "enabled" or "disabled")
+        FarmStateName = nil -- so the first state after enabling is printed again
         if state then
             if State.BossMap == "" then
                 State.NeedTravel = false
@@ -2069,7 +2012,6 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoCollectDrop = state
-        dbg("Collect", state and "enabled" or "disabled")
     end
 })
 
@@ -2085,7 +2027,6 @@ AutoTab:Toggle({
     Callback = function(state)
         State.AutoBoss = state
         resetBoss()
-        dbg("Boss", state and "enabled" or "disabled")
         if state then
             startSniffer()
             if State.BossMap == "" then
@@ -2109,7 +2050,6 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoRepeat = state
-        dbg("Repeat", state and "enabled" or "disabled")
     end
 })
 
