@@ -2100,6 +2100,7 @@ do
     State.AutoRaid = false
     State.AutoRetry = false
     State.AutoNextTier = false
+    State.ClaimRareChest = false
     State.RaidCompleted = false
 
     local R = {}                -- runtime state of Auto Solo Raid
@@ -2261,44 +2262,6 @@ do
     ------------------------------------------------------------
     -- Raid keys
     ------------------------------------------------------------
-    -- first number in the text ("12", "1,200", "3/10" -> 3)
-    local function parseNumber(label)
-        if not (label and (label:IsA("TextLabel") or label:IsA("TextButton"))) then return nil end
-        local text = (label.Text:gsub(",", ""))
-        return tonumber(text:match("%d+"))
-    end
-
-    -- Reads the Raid Key balance from every place it can show up and returns the highest value
-    -- (nil when none of them exist). The exact paths come first, then a recursive search by name,
-    -- because the GUIs can live under a different parent, or not be loaded at all in the raid place.
-    local function getRaidKeys()
-        local pg = getPlayerGui()
-        if not pg then return nil end
-
-        local labels = {}
-        local function add(l) if l then table.insert(labels, l) end end
-
-        -- RaidSelect ... Keys.RaidKeys.Content.Balance.Amount
-        add(findPath(pg, "RaidSelect", "RaidSelect", "Window", "HeaderRight", "Keys", "RaidKeys", "Content", "Balance", "Amount"))
-        local raidKeys = pg:FindFirstChild("RaidKeys", true)
-        local balance = raidKeys and raidKeys:FindFirstChild("Balance", true)
-        add(balance and balance:FindFirstChild("Amount", true))
-
-        -- Store ... Cards.raid_keys (Holdings.challenge_key.Count.Amount)
-        local card = pg:FindFirstChild("raid_keys", true) or pg:FindFirstChild("raid_keysHoldings", true)
-        if card then
-            local key = card:FindFirstChild("challenge_key", true)
-            add((key or card):FindFirstChild("Amount", true))
-        end
-
-        local best
-        for _, l in ipairs(labels) do
-            local n = parseNumber(l)
-            if n and (not best or n > best) then best = n end
-        end
-        return best
-    end
-
     ------------------------------------------------------------
     -- Combat (Auto Farm stages 1-3 and Auto Boss stage share the pack engine)
     -- Priority: Enemy Tools > Regular Enemies > Boss 2 > Egg > Main Boss (pickBossPack),
@@ -2492,24 +2455,8 @@ do
         local std = waitForChest("World1Chest", 10)
         if std then claimChest(std) end
 
-        -- Raid keys are checked AFTER the standard chest (poll a few seconds: the label can update late)
-        task.wait(1.5)
-        local keys
-        local readUntil = tick() + 3
-        repeat
-            keys = getRaidKeys()
-            if keys ~= nil then break end
-            task.wait(0.5)
-        until tick() >= readUntil or not (State.Running and State.AutoRaid)
-
-        if keys == nil then
-            -- the key labels do not exist in this place: try the rare chest anyway,
-            -- the server simply refuses it when there are no keys
-            warn("[Seoul Hub] Raid Keys label not found, trying World1ChestRare anyway.")
-            keys = 1
-        end
-
-        if keys > 0 then
+        -- Rare chest only when the "Claim Rare Chest" toggle is on
+        if State.ClaimRareChest then
             local rare = waitForChest("World1ChestRare", 4)
             if rare then claimChest(rare) end
         end
@@ -2720,6 +2667,18 @@ do
                     WindUI:Notify({ Title = "Auto Solo Raid", Content = "Turn Auto Boss off, it blocks Auto Solo Raid.", Duration = 4, Icon = "info" })
                 end
             end
+        end
+    })
+
+    RaidTab:Toggle({
+        Title = "Claim Rare Chest",
+        Flag = "ClaimRareChestToggle",
+        Desc = "Also claims World1ChestRare after the standard chest.",
+        Icon = "circle-check-big",
+        Type = "Checkbox",
+        Value = false,
+        Callback = function(state)
+            State.ClaimRareChest = state
         end
     })
 
