@@ -2673,7 +2673,6 @@ do
     RaidTab:Toggle({
         Title = "Claim Rare Chest",
         Flag = "ClaimRareChestToggle",
-        Desc = "Also claims World1ChestRare after the standard chest.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
