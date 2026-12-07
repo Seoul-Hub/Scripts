@@ -2623,7 +2623,7 @@ do
         Flag = "RaidTierSlider",
         Desc = describeTier(),
         Step = 1,
-        Value = { Min = 1, Max = 10, Default = 1 },
+        Value = { Min = 1, Max = 22, Default = 1 },
         Callback = function(value)
             local n = tonumber(value)
             if n then
