@@ -2715,7 +2715,7 @@ end
 ----------------------------------------------------------------
 -- Summon tab
 ----------------------------------------------------------------
-local SUMMON_DELAY = 1.5 -- seconds between two pulls (raise it if the server rejects fast pulls)
+local SUMMON_DELAY = 0.5 -- seconds between two pulls (raise it if the server rejects fast pulls)
 
 -- banner id (sent to PullFromBanner) <-> dropdown display name
 local BannerOrder = { "alien", "pirate", "ninja", "city", "ant" }
