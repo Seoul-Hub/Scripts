@@ -216,7 +216,7 @@ WindUI:AddTheme({
     TabIcon = Color3.fromHex("#92A4C4"),
     ElementBackground = Color3.fromHex("#0C152B"),
     ElementTitle = Color3.fromHex("#FFFFFF"),
-    ElementDesc = Color3.fromHex("#8597B8"),
+    Element = Color3.fromHex("#8597B8"),
     ElementIcon = Color3.fromHex("#92A4C4"),
     Toggle = Color3.fromHex("#15203B"),
     ToggleBar = Color3.fromHex("#4A6BBA"),
@@ -345,24 +345,24 @@ Home:Section({ Title = "Welcome", Box = false, Opened = true })
 
 Home:Paragraph({
     Title = "Seoul Hub",
-    Desc = "Welcome to Seoul Hub for " .. GameName .. ".\nA clean, lightweight script with auto farm, auto boss, player tools, FPS boost and a config system.",
+     = "Welcome to Seoul Hub for " .. GameName .. ".\nA clean, lightweight script with auto farm, auto boss, player tools, FPS boost and a config system.",
 })
 
 Home:Paragraph({
     Title = "Features",
-    Desc = "• Auto Farm (pack / army based: one teleport + one engage per pack)\n• Auto Boss (priority: Enemy Tools > Regular Enemies > Boss 2 > Main Boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
+     = "• Auto Farm (pack / army based: one teleport + one engage per pack)\n• Auto Boss (priority: Enemy Tools > Regular Enemies > Boss 2 > Main Boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
 })
 
 Home:Paragraph({
     Title = "Tips",
-    Desc = "Press K to hide or show the menu (you can change this in Misc). Closing the hub restores your graphics and walk speed to normal.",
+     = "Press K to hide or show the menu (you can change this in Misc). Closing the hub restores your graphics and walk speed to normal.",
 })
 
 Home:Section({ Title = "Community", Box = false, Opened = true })
 
 Home:Button({
     Title = "Join our Discord",
-    Desc = "Get updates, support and new scripts.",
+     = "Get updates, support and new scripts.",
     Icon = "message-square",
     Locked = false,
     Callback = confirmDiscord,
@@ -485,16 +485,16 @@ local function selectedDisplayList()
     return out
 end
 
-function describeEnemies()
+function ribeEnemies()
     local mapName = (State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]) and MapById[State.BossMap].display or "None"
     local sel = selectedDisplayList()
     return ("Map: %s\nSelected Enemies: %s"):format(mapName, #sel > 0 and table.concat(sel, ", ") or "None")
 end
 
-local function updateDesc()
+local function update()
     pcall(function()
-        if EnemyDropdown and EnemyDropdown.SetDesc then
-            EnemyDropdown:SetDesc(describeEnemies())
+        if EnemyDropdown and EnemyDropdown.Set then
+            EnemyDropdown:Set(ribeEnemies())
         end
     end)
 end
@@ -507,7 +507,7 @@ function setEnemySelection(list)
             State.SelectedIds[id] = true
         end
     end
-    updateDesc()
+    update()
 end
 
 local function refreshDropdown()
@@ -526,7 +526,7 @@ local function refreshDropdown()
     pcall(function()
         if EnemyDropdown and EnemyDropdown.Select then EnemyDropdown:Select(selectedDisplayList()) end
     end)
-    updateDesc()
+    update()
 end
 
 ----------------------------------------------------------------
@@ -626,7 +626,7 @@ end
 
 -- Called once, AFTER the dropdown exists
 function startEnemyTracking()
-    table.insert(State.Connections, workspace.DescendantAdded:Connect(tryRegister))
+    table.insert(State.Connections, workspace.endantAdded:Connect(tryRegister))
     table.insert(State.Connections, workspace.DescendantRemoving:Connect(unregister))
 
     local cached = loadMapCache()
@@ -2673,7 +2673,6 @@ do
     RaidTab:Toggle({
         Title = "Claim Rare Chest",
         Flag = "ClaimRareChestToggle",
-        Desc = "Also claims World1ChestRare after the standard chest.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
