@@ -446,7 +446,7 @@ State.CurrentMap = nil          -- detected map id
 State.SelectedIds = {}          -- [internalId] = true
 State.Blacklist = {}            -- [model] = expiry tick (kept for cleanup compatibility)
 State.PackBlacklist = {}        -- [packKey] = expiry tick
-State.StrictPack = false        -- Strict Selection: skip packs that contain any unselected enemy
+State.StrictPack = true         -- Strict Selection (default ON): skip packs that contain any unselected enemy
 
 local Enemies = {}              -- [Model] = internalId (live registry, event driven)
 local EnemyDropdown             -- set below
@@ -947,10 +947,44 @@ local function setFarmState(name)
     print("[Seoul Hub] " .. name)
 end
 
+-- Models that share a pack with one of the groups but are NOT in the Enemies registry
+-- (unknown / unresolved names). Returns [packKey] = { { id = enemyId | nil, name = modelName }, ... }
+local function findForeignMembers(groups)
+    local wanted, any = {}, false
+    for _, g in ipairs(groups) do
+        if g.pack then wanted[g.pack] = g; any = true end
+    end
+    local foreign = {}
+    if not any then return foreign end
+
+    for model, entity in pairs(buildEntityMap()) do
+        if not Enemies[model] and model.Parent and isAlive(model) then
+            local pack = safePackOf(entity)
+            local g = pack and wanted[pack]
+            if g and not Players:GetPlayerFromCharacter(model) then
+                -- skip sub-models / parents of a registered member (same enemy, different model level)
+                local related = false
+                for _, m in ipairs(g.members) do
+                    local ok, rel = pcall(function()
+                        return model:IsDescendantOf(m.model) or m.model:IsDescendantOf(model)
+                    end)
+                    if ok and rel then related = true break end
+                end
+                if not related then
+                    foreign[pack] = foreign[pack] or {}
+                    table.insert(foreign[pack], { id = resolveEnemyId(model), name = model.Name })
+                end
+            end
+        end
+    end
+    return foreign
+end
+
 -- Valid packs for Auto Farm, nearest first:
 --   keep  : at least one member is a selected enemy
 --   skip  : any member is a Strong Enemy that is NOT selected (the whole army is skipped)
---   skip  : Strict Selection is on and any member is NOT selected
+--   skip  : Strict Selection is on and ANY member of the pack is NOT selected
+--           (members that are not in the enemy registry count as not selected)
 local function buildFarmPacks(fromPos)
     local now = tick()
     cleanPackBlacklist(now)
@@ -967,8 +1001,11 @@ local function buildFarmPacks(fromPos)
     end
     if #items == 0 then return {} end
 
+    local groups = groupPacks(items, fromPos)
+    local foreign = State.StrictPack and findForeignMembers(groups) or {}
+
     local valid = {}
-    for _, g in ipairs(groupPacks(items, fromPos)) do
+    for _, g in ipairs(groups) do
         if not packBlocked(g.key, now) then
             local hasSelected, hasUnselected, strongName = false, false, nil
             for _, m in ipairs(g.members) do
@@ -977,6 +1014,16 @@ local function buildFarmPacks(fromPos)
                 else
                     hasUnselected = true
                     if STRONG[m.id] then strongName = strongName or m.name end
+                end
+            end
+
+            -- unregistered members of the same pack (strict mode only)
+            local list = g.pack and foreign[g.pack]
+            if list then
+                for _, f in ipairs(list) do
+                    if not (f.id and State.SelectedIds[f.id]) then
+                        hasUnselected = true
+                    end
                 end
             end
 
@@ -2029,10 +2076,10 @@ AutoTab:Toggle({
 AutoTab:Toggle({
     Title = "Strict Selection",
     Flag = "StrictSelectionToggle",
-    Desc = "Skip packs that contain any enemy you did not select.",
+    Desc = "Only attack packs where every enemy is selected (e.g. Vessel only, never Veil Vessel).",
     Icon = "circle-check-big",
     Type = "Checkbox",
-    Value = false,
+    Value = true,
     Callback = function(state)
         State.StrictPack = state
     end
@@ -2074,657 +2121,6 @@ AutoTab:Toggle({
         State.AutoRepeat = state
     end
 })
-
-----------------------------------------------------------------
--- Raid tab
-----------------------------------------------------------------
-do
-    ------------------------------------------------------------
-    -- Data
-    ------------------------------------------------------------
-    -- raid id -> display name, and the MAP_DATA / BOSS_MAPS id whose enemies & tools it uses
-    local RAID_DATA = {
-        { id = "marines",    display = "Marines",    mapId = "pirate" }, -- marine_phone, marine_lieutenant
-        { id = "fire_clan",  display = "Fire Clan",  mapId = "ninja"  }, -- fire/lightning/nature/water coffins
-        { id = "curse_city", display = "Curse City", mapId = "city"   },
-        { id = "ant_hive",   display = "Ant Hive",   mapId = "ant"    }, -- ant_egg (ant_egg_sac stays ignored)
-    }
-    local RaidById, RaidIdByDisplay, RaidOptions = {}, {}, {}
-    for _, r in ipairs(RAID_DATA) do
-        RaidById[r.id] = r
-        RaidIdByDisplay[r.display] = r.id
-        table.insert(RaidOptions, r.display)
-    end
-
-    local CARD_PRIORITY_12 = {
-        "overload", "killer_instinct", "elemental_fury", "quickcast", "finisher", "hold_the_line",
-        "behind_the_shield", "double_dose", "second_wind", "triage", "mend", "no_respite", "grievous_wounds",
-    }
-    local CARD_PRIORITY_3 = { "giant_slayer", "showdown" }
-    local SUPPORTED_CARDS = {}
-    for _, id in ipairs({
-        "giant_slayer", "showdown", "overload", "killer_instinct", "elemental_fury", "quickcast", "finisher",
-        "hold_the_line", "behind_the_shield", "double_dose", "second_wind", "triage", "mend", "no_respite",
-        "grievous_wounds",
-    }) do SUPPORTED_CARDS[id] = true end
-
-    State.RaidId = ""
-    State.RaidMapId = ""        -- MAP_DATA id of the selected raid (used by mapAllowed)
-    State.RaidTier = 1
-    State.AutoRaid = false
-    State.AutoRetry = false
-    State.AutoNextTier = false
-    State.ClaimRareChest = false
-    State.RaidCompleted = false
-
-    local R = {}                -- runtime state of Auto Solo Raid
-    local function resetRun()
-        R.stage = nil
-        R.target = nil
-        R.hadTarget = false
-        R.noTargetAt = nil
-        R.victory = false
-        R.voted = false
-        R.voteAt = 0
-        R.lastReady = 0
-        R.lastLobby = 0
-        R.lastVote = 0
-        R.votes = 0
-        R.gone = nil
-        R.rewardAt = R.rewardAt or 0
-        R.tpKey, R.tpAt = nil, 0
-        R.claiming = false
-        State.RaidCompleted = false
-    end
-    resetRun()
-
-    ------------------------------------------------------------
-    -- Helpers
-    ------------------------------------------------------------
-    local function describeRaid()
-        local r = RaidById[State.RaidId]
-        return "Selected Raid Map: " .. (r and r.display or "None")
-    end
-
-    local function describeTier()
-        return "Selected Tier: " .. tostring(State.RaidTier)
-    end
-
-    local function getPlayerGui()
-        return LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    end
-
-    local function findPath(root, ...)
-        local cur = root
-        for _, name in ipairs({ ... }) do
-            if not cur then return nil end
-            cur = cur:FindFirstChild(name)
-        end
-        return cur
-    end
-
-    -- true when the object and all its parents are visible / enabled
-    local function isShown(obj)
-        local p = obj
-        while p and p:IsA("Instance") do
-            if p:IsA("GuiObject") and not p.Visible then return false end
-            if p:IsA("LayerCollector") then return p.Enabled end
-            p = p.Parent
-        end
-        return true
-    end
-
-    local function getPrimaryMap()
-        local maps = workspace:FindFirstChild("Maps")
-        return maps and maps:FindFirstChild("primary")
-    end
-
-    local function fireNetwork(name, ...)
-        local remote = waitNetworkRemote(name, 5)
-        if not remote then
-            warn("[Seoul Hub] Remote not found: " .. name)
-            return false
-        end
-        local args = table.pack(...)
-        if remote:IsA("RemoteFunction") then
-            task.spawn(function() pcall(function() remote:InvokeServer(table.unpack(args, 1, args.n)) end) end)
-        else
-            remote:FireServer(table.unpack(args, 1, args.n))
-        end
-        return true
-    end
-
-    ------------------------------------------------------------
-    -- Lobby
-    ------------------------------------------------------------
-    local function createLobby()
-        if State.RaidId == "" then
-            WindUI:Notify({ Title = "Raid", Content = "Select a raid first.", Duration = 3, Icon = "ban" })
-            return false
-        end
-        -- Lobby_SetChosenChallenge:FireServer(raidId, tier)
-        return fireNetwork("Lobby_SetChosenChallenge", State.RaidId, State.RaidTier)
-    end
-
-    local function enterRaid()
-        queueReload() -- the hub reloads itself in the raid place after the teleport
-        -- Lobby_SetReady:FireServer(true, 1)
-        return fireNetwork("Lobby_SetReady", true, 1)
-    end
-
-    ------------------------------------------------------------
-    -- Stage tracking
-    -- PlayerGui.HUD.StageGameplayHUD.Content.Header.StageLabel = "Raid - Stage 1" / "Raid - Boss"
-    ------------------------------------------------------------
-    local function getStage()
-        local pg = getPlayerGui()
-        local lbl = findPath(pg, "HUD", "StageGameplayHUD", "Content", "Header", "StageLabel")
-        if not (lbl and lbl:IsA("TextLabel")) then return nil end
-        local l = lbl.Text:lower()
-        if l:find("boss", 1, true) then return "boss" end
-        local n = l:match("stage%s*(%d+)")
-        return n and tonumber(n) or nil
-    end
-
-    ------------------------------------------------------------
-    -- Intermission vote cards
-    -- PlayerGui.RaidIntermission.RaidIntermission.Vote.Overlay.Cards.<CARD_ID>
-    --   .Deal.Fade.ClipFrame.Content.Press.Button.Face.Voters (Frame)
-    ------------------------------------------------------------
-    local function getCardsFolder()
-        return findPath(getPlayerGui(), "RaidIntermission", "RaidIntermission", "Vote", "Overlay", "Cards")
-    end
-
-    -- returns active, availableById
-    local function readIntermission()
-        local cards = getCardsFolder()
-        if not cards or not isShown(cards) then return false, {} end
-        local available, anyVoters = {}, false
-        for _, card in ipairs(cards:GetChildren()) do
-            if card:IsA("GuiObject") and SUPPORTED_CARDS[card.Name] then
-                available[card.Name] = true
-                local voters = findPath(card, "Deal", "Fade", "ClipFrame", "Content", "Press", "Button", "Face", "Voters")
-                if voters and voters:IsA("GuiObject") and voters.Visible then anyVoters = true end
-            end
-        end
-        -- the vote overlay is open when its cards are shown (or a Voters frame turned visible)
-        return next(available) ~= nil or anyVoters, available
-    end
-
-    local function pickCard(available, stage)
-        local lists = {}
-        if stage == 3 then table.insert(lists, CARD_PRIORITY_3) end
-        table.insert(lists, CARD_PRIORITY_12)
-        for _, list in ipairs(lists) do
-            for _, id in ipairs(list) do
-                if available[id] then return id end
-            end
-        end
-        return next(available) -- nothing in the priority lists: take any supported card
-    end
-
-    -- PlayerGui.RaidIntermission.RaidIntermission.NextStage.Action.Ready.Button.ContentFrame.Label
-    -- shows "Next Stage" once the card vote is done and the stage can be advanced
-    local function nextStageReady()
-        local lbl = findPath(getPlayerGui(), "RaidIntermission", "RaidIntermission", "NextStage", "Action", "Ready", "Button", "ContentFrame", "Label")
-        return lbl ~= nil
-            and lbl:IsA("TextLabel")
-            and isShown(lbl)
-            and lbl.Text:lower():find("next stage", 1, true) ~= nil
-    end
-
-    ------------------------------------------------------------
-    -- Raid keys
-    ------------------------------------------------------------
-    ------------------------------------------------------------
-    -- Combat (Auto Farm stages 1-3 and Auto Boss stage share the pack engine)
-    -- Priority: Enemy Tools > Regular Enemies > Boss 2 > Egg > Main Boss (pickBossPack),
-    -- filtered to the selected raid's map through mapAllowed (State.RaidMapId).
-    ------------------------------------------------------------
-    local TELEPORT_SKIP_DIST = 12   -- already this close to the army: no teleport
-    local TELEPORT_SAME_TIME = 5    -- do not teleport to the same army again within this many seconds
-
-    -- Army = every member entity that shares one pack (Packs.packOf), 1-4 enemies.
-    -- groupPacks() runs ONE pass over Mods.Query (entity -> model), resolves each entity's pack with
-    -- Mods.Packs.packOf(entity) and groups the members of the same pack into a single army.
-    -- Armies are sorted by priority (Tools > Enemies > Boss 2 > Egg > Boss), then by distance to the player.
-    local function pickArmy(fromPos)
-        local now = tick()
-        cleanPackBlacklist(now)
-
-        local items, seen = {}, {}
-        local function add(model, prio, name)
-            if seen[model] or BossIgnoreNames[model.Name] or not isAlive(model) then return end
-            local exp = State.Blacklist[model]
-            if exp and now < exp then return end
-            local pos = getInstancePos(model)
-            if not pos then return end
-            seen[model] = true
-            table.insert(items, { model = model, pos = pos, prio = prio, name = name })
-        end
-
-        for model, info in pairs(BossModels) do
-            if mapAllowed(info.map) then add(model, info.prio, info.display) end
-        end
-        for model, id in pairs(Enemies) do
-            if mapAllowed(EnemyMap[id]) then add(model, REGULAR_ENEMY_PRIORITY, EnemyById[id]) end
-        end
-        if #items == 0 then return nil end
-
-        local armies = {}
-        for _, g in ipairs(groupPacks(items, fromPos)) do
-            if not packBlocked(g.key, now) then
-                g.prio = math.huge
-                for _, m in ipairs(g.members) do
-                    if m.prio < g.prio then g.prio = m.prio end
-                end
-                table.insert(armies, g)
-            end
-        end
-        table.sort(armies, function(a, b)
-            if a.prio ~= b.prio then return a.prio < b.prio end
-            return a.dist < b.dist
-        end)
-        return armies[1]
-    end
-
-    -- ONE teleport + ONE EngagePack (pack server id) per army, then straight on to the next army
-    -- the moment it is done: every kill event arrived, nobody alive, or a kill was seen and no further
-    -- kill follows within KILL_GRACE. No sleeps after a kill unless Auto Collect Drop is on.
-    local function combat(hrp)
-        local t = pickArmy(hrp.Position)
-        if not t then
-            R.target = nil
-            State.FarmBusy = false
-            return false
-        end
-
-        State.FarmBusy = true
-
-        -- ONE teleport per army: skip it when we are already standing on the army, or when this same
-        -- army was teleported to a moment ago (e.g. re-picked after the kill-grace / blacklist expired)
-        local nearArmy = (hrp.Position - t.nearest.pos).Magnitude <= TELEPORT_SKIP_DIST
-        local sameArmy = R.tpKey == t.key and tick() - R.tpAt < TELEPORT_SAME_TIME
-        if not (nearArmy or sameArmy) then
-            teleportToPack(hrp, t)
-            R.tpKey, R.tpAt = t.key, tick()
-            task.wait(TELEPORT_SLEEP)
-        end
-        if not anyAlive(t.members) then return true end
-
-        if not engageGroupWithRetry(t, ENGAGE_RETRY_TIME) then
-            blacklistPack(t, 10)
-            return true
-        end
-        R.hadTarget = true
-        R.target = t
-
-        local killsAtStart, total = State.KillCount, #t.members
-        local function done()
-            local kills = State.KillCount - killsAtStart
-            if kills >= total or not anyAlive(t.members) then return true end
-            return kills >= 1 and tick() - State.KillAt >= KILL_GRACE
-        end
-
-        local deadline = tick() + KILL_TIMEOUT
-        local lastAttack, lastCheck = tick(), tick()
-        while State.Running and State.AutoRaid and tick() < deadline and not done() do
-            local n = tick()
-            if n - lastAttack >= BOSS_REENGAGE then
-                lastAttack = n
-                engageGroup(t)
-            end
-            if n - lastCheck >= 0.3 then
-                lastCheck = n
-                if R.victory or nextStageReady() or readIntermission() then break end
-                local h = getRoot()
-                local better = h and pickArmy(h.Position)
-                if better and better.prio < t.prio then break end -- a higher-priority army appeared
-            end
-            task.wait()
-        end
-
-        R.target = nil
-        if done() then
-            blacklistPack(t, 3) -- never re-pick its corpses
-        elseif tick() >= deadline then
-            blacklistPack(t, 10)
-        end
-
-        -- drops: only wait when Auto Collect Drop is on
-        if State.AutoCollectDrop and State.Running and State.AutoRaid then
-            State.FarmBusy = false
-            local limit = tick() + 6
-            while State.Running and State.AutoRaid and tick() < limit and activeDropCount() > 0 do
-                task.wait()
-            end
-        end
-        return true
-    end
-
-    ------------------------------------------------------------
-    -- Chests
-    ------------------------------------------------------------
-    connectNetworkEvent("ResourcesGet_Show", function()
-        if State.AutoRaid then R.rewardAt = tick() end
-    end)
-
-    connectNetworkEvent("MatchResults_OutcomeBanner", function(outcome)
-        if not State.AutoRaid then return end
-        if tostring(outcome):lower() == "victory" then R.victory = true end
-    end)
-
-    local function findNamedChest(name)
-        local primary = getPrimaryMap()
-        return primary and primary:FindFirstChild(name, true)
-    end
-
-    local function waitForChest(name, timeout)
-        local deadline = tick() + timeout
-        while State.Running and State.AutoRaid and tick() < deadline do
-            local chest = findNamedChest(name)
-            if chest then return chest end
-            task.wait(0.25)
-        end
-        return nil
-    end
-
-    -- OpenChest by UUID (resolved by openChest -> chestCandidates), confirmed by the reward popup
-    local function claimChest(chest)
-        local hrp = getRoot()
-        if hrp then pcall(function() hrp.CFrame = chest:GetPivot() end) end
-        task.wait(0.3)
-
-        for attempt = 1, 3 do
-            if not (State.Running and State.AutoRaid) then return false end
-            local before = R.rewardAt
-            openChest(chest, attempt)
-
-            local t0 = tick()
-            while tick() - t0 < 3 and R.rewardAt == before and State.Running and State.AutoRaid do
-                task.wait(0.1)
-            end
-            if R.rewardAt ~= before then
-                -- reward popup is up: wait POPUP_DELAY, then tap to dismiss (same as Auto Boss)
-                task.wait(POPUP_DELAY)
-                local taps = 0
-                repeat
-                    clickAnywhere()
-                    taps += 1
-                    task.wait(CLICK_INTERVAL)
-                -- keep tapping while a "tap / click / continue" element is still on screen
-                until taps >= math.max(CLICK_MAX, 1) and (findTapElement() == nil or taps >= 5)
-                    or not (State.Running and State.AutoRaid)
-                return true
-            end
-        end
-        return false
-    end
-
-    local function claimRewards()
-        R.claiming = true
-        State.FarmBusy = true
-
-        -- Standard chest first
-        local std = waitForChest("World1Chest", 10)
-        if std then claimChest(std) end
-
-        -- Rare chest only when the "Claim Rare Chest" toggle is on
-        if State.ClaimRareChest then
-            local rare = waitForChest("World1ChestRare", 4)
-            if rare then claimChest(rare) end
-        end
-
-        State.FarmBusy = false
-        R.claiming = false
-        R.target = nil
-        R.votes = 0
-        R.lastVote = 0
-        State.RaidCompleted = true -- Auto Retry / Auto Next Tier take over from here
-    end
-
-    ------------------------------------------------------------
-    -- Retry / Next tier vote
-    ------------------------------------------------------------
-    local function handleVote(now, primary)
-        if not (State.AutoRetry or State.AutoNextTier) then return end
-
-        if State.AutoNextTier then
-            fireNetwork("MatchResults_SetVote", "next", 2)
-        else
-            fireNetwork("MatchResults_SetVote", "retry", 1)
-        end
-
-        -- vote sent: reset the whole raid state so the next run starts clean
-        -- (stage, target, victory flag, card vote, chest state, RaidCompleted = false)
-        resetRun()
-        State.FarmBusy = false
-        R.lastLobby = now -- grace period: do not create a lobby while the game reloads the raid
-    end
-
-    ------------------------------------------------------------
-    -- Auto Solo Raid loop
-    ------------------------------------------------------------
-    local function raidStep()
-        local now = tick()
-        local primary = getPrimaryMap()
-
-        -- 0. match finished: vote retry / next tier
-        if State.RaidCompleted then
-            handleVote(now, primary)
-            return
-        end
-        if R.claiming then return end
-
-        -- 1. lobby & map check
-        if not primary then
-            R.stage, R.target, R.hadTarget, R.victory, R.voted = nil, nil, false, false, false
-            State.FarmBusy = false
-            if now - R.lastLobby >= 10 then
-                R.lastLobby = now
-                if createLobby() then
-                    task.wait(1)
-                    enterRaid()
-                end
-            end
-            return
-        end
-
-        -- 2. track the current stage
-        local stage = getStage()
-        if stage ~= nil then
-            if stage ~= R.stage then R.target, R.hadTarget, R.noTargetAt = nil, false, nil end
-            R.stage = stage
-        end
-        stage = R.stage
-
-        -- 3. intermission: pause farming, vote a card, advance
-        local active, available = readIntermission()
-        local nextReady = nextStageReady()
-        if active or nextReady then
-            State.FarmBusy = true -- farming stays paused for the whole intermission
-            if active and not R.voted then
-                -- 1. vote a card
-                local card = pickCard(available, stage)
-                if card then
-                    R.voted = true
-                    R.voteAt = now
-                    fireNetwork("Raid_VoteCard", card)
-                end
-            elseif nextReady and now - R.lastReady >= 2 then
-                -- 2. the "Next Stage" button is visible: advance
-                R.lastReady = now
-                fireNetwork("Raid_ReadyNextStage")
-            end
-            return
-        end
-        R.voted = false
-
-        local hrp = getRoot()
-        if not hrp then return end
-
-        -- 4. boss stage: fight, then claim chests when it is over
-        if stage == "boss" then
-            if R.victory then
-                claimRewards()
-                return
-            end
-            local fighting = combat(hrp)
-            if fighting then
-                R.noTargetAt = nil
-            elseif R.hadTarget then
-                R.noTargetAt = R.noTargetAt or now
-                if now - R.noTargetAt >= 8 then -- nothing left and no banner: go for the chests anyway
-                    claimRewards()
-                end
-            end
-            return fighting
-        end
-
-        -- 5. stages 1-3: auto farm
-        R.victory = false
-        return combat(hrp)
-    end
-
-    task.spawn(function()
-        while State.Running do
-            local busy = false
-            if State.AutoRaid and not State.AutoBoss then
-                local ok, res = pcall(raidStep)
-                busy = ok and res == true -- just fought an army: go straight to the next one
-                local err = res
-                if not ok then
-                    State.FarmBusy = false
-                    R.claiming = false
-                    warn("[Seoul Hub] AutoRaid error: " .. tostring(err))
-                    task.wait(1)
-                end
-            end
-            task.wait(busy and 0 or 0.2)
-        end
-    end)
-
-    ------------------------------------------------------------
-    -- UI
-    ------------------------------------------------------------
-    local RaidTab = MainSection:Tab({ Title = "Raid", Icon = "swords", Locked = false })
-    RaidTab:Section({ Title = "Raid", Box = false, Opened = true })
-
-    local RaidDropdown
-    RaidDropdown = RaidTab:Dropdown({
-        Title = "Select Raid",
-        Flag = "TargetRaidDropdown",
-        Desc = describeRaid(),
-        Values = RaidOptions, -- always the full list
-        Value = "",
-        Multi = false,
-        Callback = function(option)
-            local display = normalizeList(option)[1]
-            State.RaidId = display and RaidIdByDisplay[display] or ""
-            local r = RaidById[State.RaidId]
-            State.RaidMapId = r and r.mapId or ""
-            pcall(function()
-                if RaidDropdown and RaidDropdown.SetDesc then
-                    RaidDropdown:SetDesc(describeRaid())
-                end
-            end)
-        end
-    })
-
-    local TierSlider
-    TierSlider = RaidTab:Slider({
-        Title = "Custom Tier",
-        Flag = "RaidTierSlider",
-        Desc = describeTier(),
-        Step = 1,
-        Value = { Min = 1, Max = 22, Default = 1 },
-        Callback = function(value)
-            local n = tonumber(value)
-            if n then
-                State.RaidTier = math.clamp(math.floor(n), 1, 10)
-                pcall(function()
-                    if TierSlider and TierSlider.SetDesc then TierSlider:SetDesc(describeTier()) end
-                end)
-            end
-        end
-    })
-
-    RaidTab:Section({ Title = "Auto Raid", Box = false, Opened = true })
-
-    RaidTab:Button({
-        Title = "Create Lobby",
-        Flag = "CreateLobbyButton",
-        Locked = false,
-        Callback = function()
-            createLobby()
-        end
-    })
-
-    local RetryToggle, NextToggle
-
-    RaidTab:Toggle({
-        Title = "Auto Solo Raid",
-        Flag = "AutoSoloRaidToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoRaid = state
-            resetRun()
-            State.FarmBusy = false
-            if state then
-                startSniffer() -- chest UUID discovery
-                if State.RaidId == "" then
-                    WindUI:Notify({ Title = "Auto Solo Raid", Content = "Select a raid first.", Duration = 3, Icon = "ban" })
-                end
-                if State.AutoBoss then
-                    WindUI:Notify({ Title = "Auto Solo Raid", Content = "Turn Auto Boss off, it blocks Auto Solo Raid.", Duration = 4, Icon = "info" })
-                end
-            end
-        end
-    })
-
-    RaidTab:Toggle({
-        Title = "Claim Rare Chest",
-        Flag = "ClaimRareChestToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.ClaimRareChest = state
-        end
-    })
-
-    RetryToggle = RaidTab:Toggle({
-        Title = "Auto Retry",
-        Flag = "AutoRetryToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoRetry = state
-            if state and State.AutoNextTier then
-                State.AutoNextTier = false -- mutual exclusion
-                pcall(function() NextToggle:Set(false) end)
-            end
-        end
-    })
-
-    NextToggle = RaidTab:Toggle({
-        Title = "Auto Next Tier",
-        Flag = "AutoNextTierToggle",
-        Icon = "circle-check-big",
-        Type = "Checkbox",
-        Value = false,
-        Callback = function(state)
-            State.AutoNextTier = state
-            if state and State.AutoRetry then
-                State.AutoRetry = false -- mutual exclusion
-                pcall(function() RetryToggle:Set(false) end)
-            end
-        end
-    })
-end
 
 ----------------------------------------------------------------
 -- Summon tab
