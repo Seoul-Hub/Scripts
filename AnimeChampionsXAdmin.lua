@@ -446,6 +446,7 @@ State.CurrentMap = nil          -- detected map id
 State.SelectedIds = {}          -- [internalId] = true
 State.Blacklist = {}            -- [model] = expiry tick (kept for cleanup compatibility)
 State.PackBlacklist = {}        -- [packKey] = expiry tick
+State.StrictPack = false        -- Strict Selection: skip packs that contain any unselected enemy
 
 local Enemies = {}              -- [Model] = internalId (live registry, event driven)
 local EnemyDropdown             -- set below
@@ -539,17 +540,26 @@ local CACHE_FILE = "Seoul Hub/lastmap.txt"
 local NameCache = {}   -- [lowerName] = internalId | false  (each distinct name is resolved once)
 local MapCounts = {}   -- [mapId] = live enemy count (maintained incrementally)
 
+-- STRICT matching: exact id, or an id followed by a real separator ("_", space, "-", ".", ":").
+-- The longest matching id always wins, so "veil_vessel_1" never resolves to "vessel".
 local function idFromName(n)
     local cached = NameCache[n]
     if cached ~= nil then return cached end
+
     local id = EnemyById[n] and n or false
     if not id then
         local best
         for eid in pairs(EnemyById) do
-            if n:sub(1, #eid) == eid and (not best or #eid > #best) then best = eid end
+            if n:sub(1, #eid) == eid then
+                local nextChar = n:sub(#eid + 1, #eid + 1)
+                if nextChar == "" or nextChar:match("[_%s%-%.:]") then
+                    if not best or #eid > #best then best = eid end
+                end
+            end
         end
         id = best or false
     end
+
     NameCache[n] = id
     return id
 end
@@ -930,16 +940,6 @@ connectNetworkEvent("KillXP_Gained", function()
 end)
 
 -- Farm state log: prints ONLY when the state changes to a new one (never on repeated loop ticks).
--- Allowed states:
---   Idle - no enemies selected
---   Traveling to map
---   Finding target: no valid pack is available.
---   Teleporting to target
---   Attacking
---   Target defeated
---   Collecting drops
---   Engage failed, finding next target
---   Kill timeout, finding next target
 local FarmStateName
 local function setFarmState(name)
     if FarmStateName == name then return end
@@ -950,6 +950,7 @@ end
 -- Valid packs for Auto Farm, nearest first:
 --   keep  : at least one member is a selected enemy
 --   skip  : any member is a Strong Enemy that is NOT selected (the whole army is skipped)
+--   skip  : Strict Selection is on and any member is NOT selected
 local function buildFarmPacks(fromPos)
     local now = tick()
     cleanPackBlacklist(now)
@@ -969,18 +970,19 @@ local function buildFarmPacks(fromPos)
     local valid = {}
     for _, g in ipairs(groupPacks(items, fromPos)) do
         if not packBlocked(g.key, now) then
-            local hasSelected, strongName = false, nil
+            local hasSelected, hasUnselected, strongName = false, false, nil
             for _, m in ipairs(g.members) do
                 if State.SelectedIds[m.id] then
                     hasSelected = true
-                elseif STRONG[m.id] then
-                    strongName = strongName or m.name
+                else
+                    hasUnselected = true
+                    if STRONG[m.id] then strongName = strongName or m.name end
                 end
             end
 
-            if hasSelected then
-                -- an unselected Strong Enemy inside the pack skips the whole army
-                if not strongName then
+            if hasSelected and not strongName then
+                -- strict mode: skip the whole pack if it contains ANY enemy you didn't select
+                if not (State.StrictPack and hasUnselected) then
                     table.insert(valid, g)
                 end
             end
@@ -2021,6 +2023,18 @@ AutoTab:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoCollectDrop = state
+    end
+})
+
+AutoTab:Toggle({
+    Title = "Strict Selection",
+    Flag = "StrictSelectionToggle",
+    Desc = "Skip packs that contain any enemy you did not select.",
+    Icon = "circle-check-big",
+    Type = "Checkbox",
+    Value = false,
+    Callback = function(state)
+        State.StrictPack = state
     end
 })
 
