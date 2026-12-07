@@ -216,7 +216,7 @@ WindUI:AddTheme({
     TabIcon = Color3.fromHex("#92A4C4"),
     ElementBackground = Color3.fromHex("#0C152B"),
     ElementTitle = Color3.fromHex("#FFFFFF"),
-    Element = Color3.fromHex("#8597B8"),
+    ElementDesc = Color3.fromHex("#8597B8"),
     ElementIcon = Color3.fromHex("#92A4C4"),
     Toggle = Color3.fromHex("#15203B"),
     ToggleBar = Color3.fromHex("#4A6BBA"),
@@ -345,24 +345,24 @@ Home:Section({ Title = "Welcome", Box = false, Opened = true })
 
 Home:Paragraph({
     Title = "Seoul Hub",
-     = "Welcome to Seoul Hub for " .. GameName .. ".\nA clean, lightweight script with auto farm, auto boss, player tools, FPS boost and a config system.",
+    Desc = "Welcome to Seoul Hub for " .. GameName .. ".\nA clean, lightweight script with auto farm, auto boss, player tools, FPS boost and a config system.",
 })
 
 Home:Paragraph({
     Title = "Features",
-     = "• Auto Farm (pack / army based: one teleport + one engage per pack)\n• Auto Boss (priority: Enemy Tools > Regular Enemies > Boss 2 > Main Boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
+    Desc = "• Auto Farm (pack / army based: one teleport + one engage per pack)\n• Auto Boss (priority: Enemy Tools > Regular Enemies > Boss 2 > Main Boss)\n• Custom Walk Speed\n• Infinite Jump\n• Anti AFK (always on)\n• Auto Rejoin\n• Boost FPS / Low Graphics\n• Save, load and auto-load configs",
 })
 
 Home:Paragraph({
     Title = "Tips",
-     = "Press K to hide or show the menu (you can change this in Misc). Closing the hub restores your graphics and walk speed to normal.",
+    Desc = "Press K to hide or show the menu (you can change this in Misc). Closing the hub restores your graphics and walk speed to normal.",
 })
 
 Home:Section({ Title = "Community", Box = false, Opened = true })
 
 Home:Button({
     Title = "Join our Discord",
-     = "Get updates, support and new scripts.",
+    Desc = "Get updates, support and new scripts.",
     Icon = "message-square",
     Locked = false,
     Callback = confirmDiscord,
@@ -485,16 +485,16 @@ local function selectedDisplayList()
     return out
 end
 
-function ribeEnemies()
+function describeEnemies()
     local mapName = (State.BossMap and State.BossMap ~= "" and MapById[State.BossMap]) and MapById[State.BossMap].display or "None"
     local sel = selectedDisplayList()
     return ("Map: %s\nSelected Enemies: %s"):format(mapName, #sel > 0 and table.concat(sel, ", ") or "None")
 end
 
-local function update()
+local function updateDesc()
     pcall(function()
-        if EnemyDropdown and EnemyDropdown.Set then
-            EnemyDropdown:Set(ribeEnemies())
+        if EnemyDropdown and EnemyDropdown.SetDesc then
+            EnemyDropdown:SetDesc(describeEnemies())
         end
     end)
 end
@@ -507,7 +507,7 @@ function setEnemySelection(list)
             State.SelectedIds[id] = true
         end
     end
-    update()
+    updateDesc()
 end
 
 local function refreshDropdown()
@@ -526,7 +526,7 @@ local function refreshDropdown()
     pcall(function()
         if EnemyDropdown and EnemyDropdown.Select then EnemyDropdown:Select(selectedDisplayList()) end
     end)
-    update()
+    updateDesc()
 end
 
 ----------------------------------------------------------------
@@ -626,7 +626,7 @@ end
 
 -- Called once, AFTER the dropdown exists
 function startEnemyTracking()
-    table.insert(State.Connections, workspace.endantAdded:Connect(tryRegister))
+    table.insert(State.Connections, workspace.DescendantAdded:Connect(tryRegister))
     table.insert(State.Connections, workspace.DescendantRemoving:Connect(unregister))
 
     local cached = loadMapCache()
@@ -2673,6 +2673,7 @@ do
     RaidTab:Toggle({
         Title = "Claim Rare Chest",
         Flag = "ClaimRareChestToggle",
+        Desc = "Also claims World1ChestRare after the standard chest.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
@@ -2765,7 +2766,7 @@ Summon:Slider({
     Flag = "SummonAmountSlider",
     Desc = "How many summons per pull.",
     Step = 1,
-    Value = { Min = 1, Max = 10, Default = 10 },
+    Value = { Min = 1, Max = 20, Default = 10 },
     Callback = function(value)
         local n = tonumber(value)
         if n then
@@ -2776,10 +2777,20 @@ Summon:Slider({
 
 Summon:Section({ Title = "Auto Summon", Box = false, Opened = true })
 
+Summon:Dropdown({
+    Title = "Use Luck Booster",
+    Desc = DescribeLuckBooster(),
+    Values = { "Category A", "Category B", "Category C" },
+    Value = "None",
+    Callback = function(option) 
+        -- option is a table: { "Category A", "Category B" }
+        print("Categories selected: " .. game:GetService("HttpService"):JSONEncode(option)) 
+    end
+})
+
 Summon:Toggle({
     Title = "Auto Summon",
     Flag = "AutoSummonToggle",
-    Desc = "Keeps pulling from the selected banner.",
     Icon = "circle-check-big",
     Type = "Checkbox",
     Value = false,
@@ -2793,6 +2804,260 @@ Summon:Toggle({
                 Icon = "ban",
             })
         end
+    end
+})
+
+----------------------------------------------------------------
+-- SetSetting helpers (Auto Trash / Auto Lock / Auto Skip)
+-- Nothing fires on startup: a setting is only sent when the user selects an option.
+----------------------------------------------------------------
+-- Remote strings (change here if the game uses different ones)
+local REMOTE_SHINY     = "Shinies"   -- Auto Trash / Auto Lock : Shiny
+local REMOTE_NON_SHINY = "NonShiny"  -- Auto Skip : Non-Shiny (only used by Auto Skip)
+
+-- display option -> remote value
+local TRASH_REMOTE = { ["None"] = "All", ["Shiny"] = REMOTE_SHINY, ["All"] = "None" } -- None = dismantle nothing, All = dismantle everything
+local LOCK_REMOTE  = { ["None"] = "None", ["Shiny"] = REMOTE_SHINY, ["All"] = "All" }
+local SKIP_REMOTE  = { ["None"] = "None", ["Non-Shiny"] = REMOTE_NON_SHINY, ["All"] = "All" }
+
+-- dropdown values (advanced style: Title + Icon). A fresh table per dropdown.
+local function trashValues()
+    return {
+        { Title = "None"},
+        { Title = "Shiny"},
+        { Title = "All"},
+    }
+end
+local function lockValues()
+    return {
+        { Title = "None"},
+        { Title = "Shiny"},
+        { Title = "All"},
+    }
+end
+local function skipValues()
+    return {
+        { Title = "None"},
+        { Title = "Non-Shiny"},
+        { Title = "All"},
+    }
+end
+
+-- ReplicatedStorage.Network.SetSetting:FireServer(settingName, remoteValue)
+local function fireSetting(settingName, remoteValue)
+    task.spawn(function()
+        local remote = waitNetworkRemote("SetSetting", 5)
+        if not remote then
+            warn("[Seoul Hub] SetSetting remote not found")
+            return
+        end
+        local ok, err = pcall(function()
+            if remote:IsA("RemoteFunction") then
+                remote:InvokeServer(settingName, remoteValue)
+            else
+                remote:FireServer(settingName, remoteValue)
+            end
+        end)
+        if not ok then
+            warn("[Seoul Hub] SetSetting failed (" .. settingName .. "): " .. tostring(err))
+        end
+    end)
+end
+
+-- advanced dropdowns give a table ({ Title, Icon }), plain ones a string
+local function optionTitle(option)
+    if type(option) == "table" then
+        return option.Title or option[1]
+    end
+    if type(option) == "string" and option ~= "" then return option end
+    return nil
+end
+
+-- Updates "Selected: X" and fires the setting
+local function onSettingPicked(dropdown, settingName, remoteMap, option)
+    local title = optionTitle(option)
+    local remoteValue = title and remoteMap[title]
+    if not remoteValue then return end -- empty / unknown: do nothing
+    pcall(function()
+        if dropdown and dropdown.SetDesc then
+            dropdown:SetDesc("Selected: " .. title)
+        end
+    end)
+    fireSetting(settingName, remoteValue)
+end
+
+Summon:Section({ Title = "Auto Trash", Box = false, Opened = true })
+
+local DismantleRareDropdown
+DismantleRareDropdown = Summon:Dropdown({
+    Title = "Rare",
+    Flag = "DismantleRareDropdown",
+    Desc = "Selected: ",
+    Values = trashValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(DismantleRareDropdown, "AutoDismantleRare", TRASH_REMOTE, option)
+    end
+})
+
+local DismantleEpicDropdown
+DismantleEpicDropdown = Summon:Dropdown({
+    Title = "Epic",
+    Flag = "DismantleEpicDropdown",
+    Desc = "Selected: ",
+    Values = trashValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(DismantleEpicDropdown, "AutoDismantleEpic", TRASH_REMOTE, option)
+    end
+})
+
+local DismantleLegendaryDropdown
+DismantleLegendaryDropdown = Summon:Dropdown({
+    Title = "Legendary",
+    Flag = "DismantleLegendaryDropdown",
+    Desc = "Selected: ",
+    Values = trashValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(DismantleLegendaryDropdown, "AutoDismantleLegendary", TRASH_REMOTE, option)
+    end
+})
+
+local DismantleMythicDropdown
+DismantleMythicDropdown = Summon:Dropdown({
+    Title = "Mythic",
+    Flag = "DismantleMythicDropdown",
+    Desc = "Selected: ",
+    Values = trashValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(DismantleMythicDropdown, "AutoDismantleMythic", TRASH_REMOTE, option)
+    end
+})
+
+Summon:Section({ Title = "Auto Lock", Box = false, Opened = true })
+
+local LockRareDropdown
+LockRareDropdown = Summon:Dropdown({
+    Title = "Rare",
+    Flag = "LockRareDropdown",
+    Desc = "Selected: ",
+    Values = lockValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(LockRareDropdown, "AutoLockRare", LOCK_REMOTE, option)
+    end
+})
+
+local LockEpicDropdown
+LockEpicDropdown = Summon:Dropdown({
+    Title = "Epic",
+    Flag = "LockEpicDropdown",
+    Desc = "Selected: ",
+    Values = lockValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(LockEpicDropdown, "AutoLockEpic", LOCK_REMOTE, option)
+    end
+})
+
+local LockLegendaryDropdown
+LockLegendaryDropdown = Summon:Dropdown({
+    Title = "Legendary",
+    Flag = "LockLegendaryDropdown",
+    Desc = "Selected: ",
+    Values = lockValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(LockLegendaryDropdown, "AutoLockLegendary", LOCK_REMOTE, option)
+    end
+})
+
+local LockMythicDropdown
+LockMythicDropdown = Summon:Dropdown({
+    Title = "Mythic",
+    Flag = "LockMythicDropdown",
+    Desc = "Selected: ",
+    Values = lockValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(LockMythicDropdown, "AutoLockMythic", LOCK_REMOTE, option)
+    end
+})
+
+local LockCosmicDropdown
+LockCosmicDropdown = Summon:Dropdown({
+    Title = "Cosmic",
+    Flag = "LockCosmicDropdown",
+    Desc = "Selected: ",
+    Values = lockValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(LockCosmicDropdown, "AutoLockSecret", LOCK_REMOTE, option)
+    end
+})
+
+Summon:Section({ Title = "Auto Skip", Box = false, Opened = true })
+
+local SkipRareDropdown
+SkipRareDropdown = Summon:Dropdown({
+    Title = "Rare",
+    Flag = "SkipRareDropdown",
+    Desc = "Selected: ",
+    Values = skipValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(SkipRareDropdown, "AutoSkipRare", SKIP_REMOTE, option)
+    end
+})
+
+local SkipEpicDropdown
+SkipEpicDropdown = Summon:Dropdown({
+    Title = "Epic",
+    Flag = "SkipEpicDropdown",
+    Desc = "Selected: ",
+    Values = skipValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(SkipEpicDropdown, "AutoSkipEpic", SKIP_REMOTE, option)
+    end
+})
+
+local SkipLegendaryDropdown
+SkipLegendaryDropdown = Summon:Dropdown({
+    Title = "Legendary",
+    Flag = "SkipLegendaryDropdown",
+    Desc = "Selected: ",
+    Values = skipValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(SkipLegendaryDropdown, "AutoSkipLegendary", SKIP_REMOTE, option)
+    end
+})
+
+local SkipMythicDropdown
+SkipMythicDropdown = Summon:Dropdown({
+    Title = "Mythic",
+    Flag = "SkipMythicDropdown",
+    Desc = "Selected: ",
+    Values = skipValues(),
+    Value = "",
+    Multi = false,
+    Callback = function(option)
+        onSettingPicked(SkipMythicDropdown, "AutoSkipMythic", SKIP_REMOTE, option)
     end
 })
 
