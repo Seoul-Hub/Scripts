@@ -1,4 +1,4 @@
-local GameName = "Anime Champions X [NEW]"
+local GameName = "Anime Champions X"
 local DISCORD_LINK = "https://discord.gg/ZDb4KUQRwR"
 
 local SCRIPT_URL = "https://raw.githubusercontent.com/Seoul-Hub/Scripts/refs/heads/main/AnimeChampionsXAdmin.lua"
@@ -2734,9 +2734,50 @@ for _, id in ipairs(BannerOrder) do
     BannerIdByDisplay[BannerDisplay[id]] = id
 end
 
-State.SummonBanner = ""   -- selected banner id (alien / pirate / ninja / city)
-State.SummonAmount = 10   -- Custom How Many (1 - 10)
+-- luck booster: display option -> booster id (sent as the 3rd argument of PullFromBanner)
+-- "None" maps to nil (a nil table value simply means "no booster")
+local BoosterOptions = { "None", "Luck Booster", "Super Luck Booster", "Ultra Luck Booster" }
+local BoosterIdByDisplay = {
+    ["None"]               = nil,
+    ["Luck Booster"]       = "luck_booster",
+    ["Super Luck Booster"] = "super_luck_booster",
+    ["Ultra Luck Booster"] = "ultra_luck_booster",
+}
+
+local SUMMON_COST = 50       -- Gems per single summon (5x = 250, 10x = 500, 20x = 1,000)
+local SUMMON_MAX_PULL = 20  -- highest pull size (Custom How Many slider)
+local SUMMON_FAIL_LIMIT = 5 -- consecutive failed requests before Auto Summon stops itself
+
+State.SummonBanner = ""     -- selected banner id (alien / pirate / ninja / city / ant)
+State.SummonAmount = 10     -- Custom How Many (1 - 20) = customPull, never modified by the downshift
+State.SummonBooster = nil   -- selected booster id (nil = None)
+State.SummonBoosterName = "None"
+State.SummonLimit = 1       -- Custom Summon: 0 = unlimited, N >= 1 = N requests per activation
+State.SummonDone = 0        -- completed requests in the current activation
 State.AutoSummon = false
+
+local function describeBooster()
+    return "Selected Booster: " .. State.SummonBoosterName
+end
+
+local function describeSummonLimit()
+    return "Custom Summon: " .. tostring(State.SummonLimit) .. " (0 = Unlimited)"
+end
+
+-- Players.<PlayerName>.leaderstats.Gems (IntValue); nil when it can't be found
+local function getGems()
+    local stats = LocalPlayer:FindFirstChild("leaderstats")
+    local gems = stats and stats:FindFirstChild("Gems")
+    if gems and (gems:IsA("IntValue") or gems:IsA("NumberValue")) then
+        return gems.Value
+    end
+    return nil
+end
+
+-- how many requests of `pull` summons the current Gems can pay for
+local function maxReachableSummons(gems, pull)
+    return math.floor(gems / (pull * SUMMON_COST))
+end
 
 local Summon = MainSection:Tab({ Title = "Summon", Icon = "star", Locked = false })
 
@@ -2766,29 +2807,66 @@ Summon:Slider({
     Flag = "SummonAmountSlider",
     Desc = "How many summons per pull.",
     Step = 1,
-    Value = { Min = 1, Max = 20, Default = 10 },
+    Value = { Min = 1, Max = SUMMON_MAX_PULL, Default = 10 },
     Callback = function(value)
         local n = tonumber(value)
         if n then
-            State.SummonAmount = math.clamp(math.floor(n), 1, 10)
+            State.SummonAmount = math.clamp(math.floor(n), 1, SUMMON_MAX_PULL)
         end
     end
 })
 
 Summon:Section({ Title = "Auto Summon", Box = false, Opened = true })
 
-Summon:Dropdown({
+-- Use Luck Booster: single select, default None (nil)
+local BoosterDropdown
+BoosterDropdown = Summon:Dropdown({
     Title = "Use Luck Booster",
-    Desc = DescribeLuckBooster(),
-    Values = { "Category A", "Category B", "Category C" },
+    Flag = "SummonBoosterDropdown",
+    Desc = describeBooster(),
+    Values = BoosterOptions,
     Value = "None",
-    Callback = function(option) 
-        -- option is a table: { "Category A", "Category B" }
-        print("Categories selected: " .. game:GetService("HttpService"):JSONEncode(option)) 
+    Multi = false,
+    Callback = function(option)
+        local display = normalizeList(option)[1]
+        if not display or BoosterIdByDisplay[display] == nil and display ~= "None" then
+            display = "None" -- empty / unknown option falls back to None
+        end
+
+        State.SummonBoosterName = display
+        State.SummonBooster = BoosterIdByDisplay[display] -- nil when "None"
+
+        pcall(function()
+            if BoosterDropdown and BoosterDropdown.SetDesc then
+                BoosterDropdown:SetDesc(describeBooster())
+            end
+        end)
     end
 })
 
-Summon:Toggle({
+-- Custom Summon: numeric input, non-negative integer, 0 = unlimited, default 1
+local SummonLimitInput
+SummonLimitInput = Summon:Input({
+    Title = "Custom Summon",
+    Flag = "CustomSummonInput",
+    Desc = describeSummonLimit(),
+    Value = "1",
+    Type = "Input",
+    Placeholder = "0 = Unlimited",
+    Callback = function(input)
+        local text = tostring(input or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local n = text:match("^%d+$") and tonumber(text) or 1 -- empty / invalid -> default 1
+        State.SummonLimit = n
+        pcall(function()
+            if SummonLimitInput and SummonLimitInput.SetDesc then
+                SummonLimitInput:SetDesc(describeSummonLimit())
+            end
+        end)
+    end
+})
+
+local AutoSummonToggle
+AutoSummonToggle = Summon:Toggle({
     Title = "Auto Summon",
     Flag = "AutoSummonToggle",
     Icon = "circle-check-big",
@@ -2796,16 +2874,47 @@ Summon:Toggle({
     Value = false,
     Callback = function(state)
         State.AutoSummon = state
-        if state and State.SummonBanner == "" then
+        State.SummonDone = 0 -- every activation starts a fresh count
+        if not state then return end
+
+        if State.SummonBanner == "" then
             WindUI:Notify({
                 Title = "Auto Summon",
                 Content = "Select a banner first.",
                 Duration = 3,
                 Icon = "ban",
             })
+            return
+        end
+
+        -- Fixed Count Mode: compare the target with what the current Gems can pay for
+        if State.SummonLimit >= 1 then
+            local gems = getGems()
+            if gems then
+                local reachable = maxReachableSummons(gems, State.SummonAmount)
+                if State.SummonLimit > reachable then
+                    WindUI:Notify({
+                        Title = "Auto Summon",
+                        Content = "Insufficient Gems: You can only perform up to " .. reachable .. " summons.",
+                        Duration = 4,
+                        Icon = "info",
+                    })
+                end
+            end
         end
     end
 })
+
+-- stops Auto Summon and resets the toggle to false
+local function stopAutoSummon(reason, icon)
+    State.AutoSummon = false
+    pcall(function()
+        if AutoSummonToggle and AutoSummonToggle.Set then AutoSummonToggle:Set(false) end
+    end)
+    if reason then
+        WindUI:Notify({ Title = "Auto Summon", Content = reason, Duration = 4, Icon = icon or "info" })
+    end
+end
 
 ----------------------------------------------------------------
 -- SetSetting helpers (Auto Trash / Auto Lock / Auto Skip)
@@ -3061,27 +3170,77 @@ SkipMythicDropdown = Summon:Dropdown({
     end
 })
 
--- ReplicatedStorage.Network.PullFromBanner:InvokeServer(bannerId, amount, nil)
+-- ReplicatedStorage.Network.PullFromBanner:InvokeServer(bannerId, amount, boosterId | nil)
+--   Luck booster selected: InvokeServer("ant", 1, "luck_booster")
+--   None selected:         InvokeServer("ant", 1, nil)
+--
+-- Custom Summon = 0  -> unlimited: pulls until toggled off / Gems < 50 (downshifts the pull size near the end)
+-- Custom Summon = N  -> N requests per activation, then the toggle resets to false
 task.spawn(function()
+    local fails, warnedGems = 0, false
+
     while State.Running do
         task.wait(0.25)
 
-        if State.AutoSummon and State.SummonBanner ~= "" then
+        if not (State.AutoSummon and State.SummonBanner ~= "") then
+            fails = 0
+        else
+            local limit = State.SummonLimit
+
+            -- Fixed Count Mode: target reached
+            if limit >= 1 and State.SummonDone >= limit then
+                stopAutoSummon("Done: " .. State.SummonDone .. " summon(s) completed.", "check")
+                continue
+            end
+
+            local gems = getGems()
+            if gems == nil then
+                if not warnedGems then
+                    warnedGems = true
+                    warn("[Seoul Hub] leaderstats.Gems not found, Auto Summon is waiting for it.")
+                end
+                task.wait(1)
+                continue
+            end
+            warnedGems = false
+
+            -- pull size: customPull (slider value, never modified) unless Gems can't pay for it
+            local customPull = State.SummonAmount
+            local pull = customPull
+            if gems < customPull * SUMMON_COST then
+                if limit == 0 and gems >= SUMMON_COST then
+                    -- Unlimited Mode downshift: 950 Gems -> 19, 500 -> 10, 50 -> 1
+                    pull = math.min(customPull, math.floor(gems / SUMMON_COST))
+                else
+                    stopAutoSummon("Not enough Gems to summon.", "ban")
+                    continue
+                end
+            end
+
             local remote = waitNetworkRemote("PullFromBanner", 5) -- retries until the remote exists
-            if remote then
-                local banner, amount = State.SummonBanner, State.SummonAmount
+            if remote and State.AutoSummon then
+                -- snapshot once per pull so the three arguments always match each other
+                local banner, booster = State.SummonBanner, State.SummonBooster
                 local ok, err
                 if remote:IsA("RemoteFunction") then
-                    ok, err = pcall(function() return remote:InvokeServer(banner, amount, nil) end)
+                    ok, err = pcall(function() return remote:InvokeServer(banner, pull, booster) end)
                 else
-                    ok, err = pcall(function() remote:FireServer(banner, amount, nil) end)
+                    ok, err = pcall(function() remote:FireServer(banner, pull, booster) end)
                 end
 
                 if ok then
+                    fails = 0
+                    State.SummonDone += 1
                     task.wait(SUMMON_DELAY)
                 else
+                    fails += 1
                     warn("[Seoul Hub] PullFromBanner failed: " .. tostring(err))
-                    task.wait(3)
+                    if fails >= SUMMON_FAIL_LIMIT then
+                        fails = 0
+                        stopAutoSummon("Summon failed " .. SUMMON_FAIL_LIMIT .. " times in a row, stopped.", "ban")
+                    else
+                        task.wait(3)
+                    end
                 end
             end
         end
