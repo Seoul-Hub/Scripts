@@ -2559,9 +2559,12 @@ do
 
     -- OpenChest by UUID (resolved by openChest -> chestCandidates), confirmed by the reward popup
     local function claimChest(chest)
-        local hrp = getRoot()
-        if hrp then pcall(function() hrp.CFrame = chest:GetPivot() end) end
-        task.wait(0.3)
+        -- no teleport: wait until the chest's UUID is detected, then claim it remotely
+        -- (OpenChest:FireServer(uuid), sent by openChest)
+        local detectUntil = tick() + 5
+        while State.Running and State.AutoRaid and tick() < detectUntil and #chestCandidates(chest) == 0 do
+            task.wait(0.2)
+        end
 
         for attempt = 1, 3 do
             if not (State.Running and State.AutoRaid) then return false end
@@ -2765,7 +2768,7 @@ do
         Flag = "RaidTierSlider",
         Desc = describeTier(),
         Step = 1,
-        Value = { Min = 1, Max = 22, Default = 1 },
+        Value = { Min = 1, Max = 10, Default = 1 },
         Callback = function(value)
             local n = tonumber(value)
             if n then
@@ -2815,6 +2818,7 @@ do
     RaidTab:Toggle({
         Title = "Claim Rare Chest",
         Flag = "ClaimRareChestToggle",
+        Desc = "Also claims World1ChestRare after the standard chest.",
         Icon = "circle-check-big",
         Type = "Checkbox",
         Value = false,
