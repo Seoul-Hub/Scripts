@@ -2890,7 +2890,7 @@ do
     }
 
     local SUMMON_COST = 50       -- Gems per single summon (5x = 250, 10x = 500, 20x = 1,000)
-    local SUMMON_MAX_PULL = 20  -- highest pull size (Custom How Many slider)
+    local SUMMON_MAX_PULL = 30  -- highest pull size (Custom How Many slider)
     local SUMMON_FAIL_LIMIT = 5 -- consecutive failed requests before Auto Summon stops itself
 
     State.SummonBanner = ""     -- selected banner id (alien / pirate / ninja / city / ant)
